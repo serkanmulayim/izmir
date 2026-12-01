@@ -1,0 +1,116 @@
+"""Dev tool: run the real Izmir adapter and server with an echo instead of a model, to test apps without an LLM.
+
+Loads the plugin through Hermes's own plugin loader in a throwaway Hermes home, prints a pairing QR and text, and
+answers every message with typing, an echo reply and made-up statistics. Send "approve" for an approval
+card or "choose" for a multiple-choice card. Run it with a Python that has
+Hermes and aiohttp, from a hermes-agent checkout:
+
+    python ../izmir/tools/echo_gateway.py --port 8790 [--home /tmp/izmir-echo]
+"""
+
+import argparse
+import asyncio
+import os
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1]  # the plugin package (repo root)
+
+
+def main() -> None:
+    """Load the plugin, start the adapter and echo forever."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--port", type=int, default=8790, help="listening port (default 8790)")
+    parser.add_argument("--host", default="127.0.0.1", help="listening address (default 127.0.0.1)")
+    parser.add_argument("--home", default="", help="Hermes home to use (default: a new temp folder)")
+    parser.add_argument("--delay", type=float, default=1.5, help="seconds of 'typing' before each reply")
+    args = parser.parse_args()
+
+    home = Path(args.home or tempfile.mkdtemp(prefix="izmir-echo-"))
+    (home / "plugins" / "platforms").mkdir(parents=True, exist_ok=True)
+    link = home / "plugins" / "platforms" / "izmir"
+    if not link.exists():
+        link.symlink_to(PLUGIN_DIR)
+    (home / "config.yaml").write_text("plugins:\n  enabled:\n    - izmir\n")
+    os.environ.update(HERMES_HOME=str(home), IZMIR_ENABLED="true", IZMIR_NAME="Echo Hermes")
+
+    from hermes_cli.plugins import discover_plugins, get_plugin_manager
+    discover_plugins(force=True)
+    from gateway.config import PlatformConfig
+    from gateway.platform_registry import platform_registry
+    from hermes_cli.lifecycle import invoke_hook
+
+    manager = get_plugin_manager()
+    adapter = platform_registry.get("izmir").adapter_factory(
+        PlatformConfig(enabled=True, extra={"host": args.host, "port": str(args.port)}))
+
+    async def echo(event) -> None:
+        """Answer like a quick agent: typing, reply, statistics."""
+        chat = event.source.chat_id
+
+        async def ask(word: str) -> bool:
+            """'approve' → an approval card, 'choose' → a clarify card; reply with what was picked."""
+            from tools import approval, clarify_gateway
+            from tools.approval_gateway_wait import _ApprovalEntry
+            session = f"echo:{chat}"
+            if word == "approve":
+                request_id = uuid.uuid4().hex
+                entry = _ApprovalEntry({"command": "rm -rf ./build", "request_id": request_id})
+                approval._gateway_queues.setdefault(session, []).append(entry)  # what a waiting agent registers
+                await adapter.send_exec_approval(chat_id=chat, command="rm -rf ./build", session_key=session,
+                                                 description="delete a folder", request_id=request_id)
+                await asyncio.to_thread(entry.event.wait, 300)
+                await adapter.send(chat, f"Approval answer: `{entry.result or 'timed out'}`")
+                return True
+            if word == "choose":
+                clarify_id = uuid.uuid4().hex
+                clarify_gateway.register(clarify_id, session, "Which colour?", ["Purple", "Green", "Blue"],
+                                         authority=None)
+                await adapter.send_clarify(chat, "Which colour?", ["Purple", "Green", "Blue"], clarify_id, session)
+                answer = await asyncio.to_thread(clarify_gateway.wait_for_response, clarify_id, 300)
+                await adapter.send(chat, f"Clarify answer: **{answer}**")
+                return True
+            return False
+
+        async def reply() -> None:
+            """Reply after a short 'typing' pause (the gateway also answers asynchronously)."""
+            await adapter.send_typing(chat)
+            await asyncio.sleep(args.delay)
+            text = event.text or ""
+            if await ask(text.strip().lower()):
+                return
+            answer = (f"**Echo:** {text}\n\n| words | characters |\n|---|---|\n| {len(text.split())} | {len(text)} |"
+                      if not text.startswith("/") else f"`{text.split()[0]}` would run on a real Hermes.")
+            await adapter.send(chat, answer)
+            os.environ.update(HERMES_SESSION_PLATFORM="izmir", HERMES_SESSION_CHAT_ID=chat)
+            t0 = time.time()
+            invoke_hook("post_api_request", platform="izmir", model="echo-1", context_length=128_000,
+                        started_at=t0 - args.delay, first_chunk_at=t0 - args.delay + 0.3,
+                        usage={"prompt_tokens": 1200 + len(text), "output_tokens": 40, "input_tokens": 200,
+                               "cache_read_tokens": 1000})
+            await asyncio.to_thread(invoke_hook, "post_llm_call", platform="izmir")
+
+        asyncio.get_running_loop().create_task(reply())
+
+    adapter.handle_message = echo
+
+    async def run() -> None:
+        """Connect, show a pairing code, serve until interrupted."""
+        if not await adapter.connect():
+            sys.exit(f"could not listen on {args.host}:{args.port}")
+        print(f"Echo Hermes (Izmir) on https://{args.host}:{adapter.port}  home={home}", flush=True)
+        manager._cli_commands["izmir"]["handler_fn"](type("Args", (), {"izmir_cmd": "pair"})())
+        sys.stdout.flush()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()

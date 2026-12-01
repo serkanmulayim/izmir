@@ -1,0 +1,1618 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Izmir API",
+    "version": "0.1.0",
+    "description": "Chat API an app speaks to Izmir. Keys, encryption, pairing and signing: docs/chapters/encryption-and-pairing-protocol.md."
+  },
+  "paths": {
+    "/v1/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Izmir's version and the protocols it serves",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pair": {
+      "post": {
+        "operationId": "pair",
+        "summary": "Pairing handshake (sealed boxes; see the encryption and pairing protocol)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairBoxes"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairBoxes"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/profiles": {
+      "get": {
+        "operationId": "list_profiles",
+        "summary": "Profiles this Hermes serves",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Profiles"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
+    "/v1/keys": {
+      "get": {
+        "operationId": "keys",
+        "summary": "Every KEK, locked to this device's agreement key",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Keys"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
+    "/v1/p/{profile}/commands": {
+      "get": {
+        "operationId": "commands",
+        "summary": "The profile's slash commands",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Commands"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
+    "/v1/p/{profile}/conversations/{item_id}": {
+      "delete": {
+        "operationId": "delete_conversation",
+        "summary": "Delete a conversation (and Hermes's sessions of it)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          },
+          {
+            "$ref": "#/components/parameters/item_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deleted"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      },
+      "patch": {
+        "operationId": "rename_conversation",
+        "summary": "Rename a conversation (sealed title)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          },
+          {
+            "$ref": "#/components/parameters/item_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "400": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
+    "/v1/p/{profile}/messages": {
+      "post": {
+        "operationId": "send",
+        "summary": "Send a message (idempotent on id)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "400": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
+    "/v1/p/{profile}/sync": {
+      "get": {
+        "operationId": "sync",
+        "summary": "Events after a cursor; long-poll up to wait seconds",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          },
+          {
+            "$ref": "#/components/parameters/cursor"
+          },
+          {
+            "$ref": "#/components/parameters/wait"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sync"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "400": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
+    "/v1/p/{profile}/files/{item_id}": {
+      "get": {
+        "operationId": "download",
+        "summary": "Download an encrypted file",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          },
+          {
+            "$ref": "#/components/parameters/item_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
+    "/v1/p/{profile}/files": {
+      "post": {
+        "operationId": "upload",
+        "summary": "Upload an encrypted file",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          },
+          {
+            "$ref": "#/components/parameters/conversation_id"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "400": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
+    "/v1/p/{profile}/cards/{item_id}/answer": {
+      "post": {
+        "operationId": "answer_card",
+        "summary": "Answer an approval or question card",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          },
+          {
+            "$ref": "#/components/parameters/item_id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "400": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CardAnswer"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ]
+          },
+          "server_time": {
+            "type": "integer",
+            "description": "only with bad_time"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "const": "izmir"
+          },
+          "version": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "object",
+            "properties": {
+              "min": {
+                "type": "integer"
+              },
+              "max": {
+                "type": "integer"
+              },
+              "deprecated": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            },
+            "required": [
+              "min",
+              "max",
+              "deprecated"
+            ]
+          }
+        },
+        "required": [
+          "server",
+          "version",
+          "protocol"
+        ]
+      },
+      "PairBoxes": {
+        "type": "object",
+        "properties": {
+          "epk": {
+            "type": "string",
+            "description": "one-time public key, uncompressed P-256, base64url"
+          },
+          "box": {
+            "type": "string",
+            "description": "AES-256-GCM sealed JSON: IV | ciphertext | tag, base64url"
+          }
+        },
+        "required": [
+          "epk",
+          "box"
+        ]
+      },
+      "Keys": {
+        "type": "object",
+        "properties": {
+          "current": {
+            "type": "string",
+            "description": "id of the KEK for new items"
+          },
+          "epk": {
+            "type": "string",
+            "description": "Izmir's one-time public key for this delivery"
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string",
+                  "description": "KEK sealed with HKDF(ECDH(x, agreement key), \"kek\")"
+                }
+              },
+              "required": [
+                "id",
+                "key"
+              ]
+            }
+          }
+        },
+        "required": [
+          "current",
+          "epk",
+          "keys"
+        ]
+      },
+      "Profiles": {
+        "type": "object",
+        "properties": {
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ]
+            }
+          }
+        },
+        "required": [
+          "profiles"
+        ]
+      },
+      "Commands": {
+        "type": "object",
+        "properties": {
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "args": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          }
+        },
+        "required": [
+          "commands"
+        ]
+      },
+      "Envelope": {
+        "type": "object",
+        "properties": {
+          "v": {
+            "const": 1
+          },
+          "kek": {
+            "type": "string"
+          },
+          "dek": {
+            "type": "string",
+            "description": "base64url, no padding"
+          },
+          "ct": {
+            "type": "string",
+            "description": "base64url, no padding"
+          }
+        },
+        "required": [
+          "v",
+          "kek",
+          "dek",
+          "ct"
+        ]
+      },
+      "Message": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "sender": {
+            "enum": [
+              "user",
+              "agent"
+            ]
+          },
+          "type": {
+            "enum": [
+              "text",
+              "file",
+              "card",
+              "metrics"
+            ]
+          },
+          "enc": {
+            "$ref": "#/components/schemas/Envelope"
+          },
+          "status": {
+            "enum": [
+              "sent",
+              "delivered",
+              "failed"
+            ]
+          },
+          "created": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "conversation_id",
+          "sender",
+          "type",
+          "enc",
+          "status",
+          "created"
+        ]
+      },
+      "MessageResponse": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "$ref": "#/components/schemas/Message"
+          }
+        },
+        "required": [
+          "message"
+        ]
+      },
+      "SendRequest": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "text",
+              "file"
+            ]
+          },
+          "enc": {
+            "$ref": "#/components/schemas/Envelope"
+          }
+        },
+        "required": [
+          "id",
+          "conversation_id",
+          "type",
+          "enc"
+        ]
+      },
+      "Conversation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "$ref": "#/components/schemas/Envelope"
+          },
+          "created": {
+            "type": "number"
+          },
+          "updated": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "created",
+          "updated"
+        ]
+      },
+      "ConversationResponse": {
+        "type": "object",
+        "properties": {
+          "conversation": {
+            "$ref": "#/components/schemas/Conversation"
+          }
+        },
+        "required": [
+          "conversation"
+        ]
+      },
+      "RenameRequest": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "$ref": "#/components/schemas/Envelope"
+          }
+        },
+        "required": [
+          "title"
+        ]
+      },
+      "Deleted": {
+        "type": "object",
+        "properties": {
+          "hermes_session": {
+            "enum": [
+              "deleted",
+              "pending"
+            ]
+          }
+        },
+        "required": [
+          "hermes_session"
+        ]
+      },
+      "Event": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string",
+            "description": "message, status, conversation, conversation_deleted; apps ignore unknown kinds"
+          },
+          "data": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "seq",
+          "kind",
+          "data"
+        ]
+      },
+      "Sync": {
+        "type": "object",
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          },
+          "cursor": {
+            "type": "integer"
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "typing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "events",
+          "cursor",
+          "more",
+          "typing"
+        ]
+      },
+      "FileResponse": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "size": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "size"
+            ]
+          }
+        },
+        "required": [
+          "file"
+        ]
+      },
+      "CardAnswer": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "string",
+            "description": "one option value, or \"other\""
+          }
+        },
+        "required": [
+          "value"
+        ]
+      }
+    },
+    "parameters": {
+      "Protocol": {
+        "name": "X-Izmir-Protocol",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "integer"
+        },
+        "description": "The protocol version the app speaks"
+      },
+      "Device": {
+        "name": "X-Izmir-Device",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "device_id from pairing"
+      },
+      "Time": {
+        "name": "X-Izmir-Time",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Unix time in seconds; within 5 minutes of Izmir's clock"
+      },
+      "Nonce": {
+        "name": "X-Izmir-Nonce",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "16 random bytes, base64url, never reused"
+      },
+      "Signature": {
+        "name": "X-Izmir-Signature",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "ECDSA P-256/SHA-256 (DER, base64url) by the device's signing key over izmir/v1|req|METHOD|path?query|time|nonce|body hash"
+      },
+      "profile": {
+        "name": "profile",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "profile id (default = the main profile)"
+      },
+      "item_id": {
+        "name": "item_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        }
+      },
+      "cursor": {
+        "name": "cursor",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "default": 0
+        },
+        "description": "events after this sequence number; -1 = only the latest cursor"
+      },
+      "wait": {
+        "name": "wait",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600
+        },
+        "description": "seconds to wait for news (long-poll)"
+      },
+      "conversation_id": {
+        "name": "conversation_id",
+        "in": "query",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "id": {
+        "name": "id",
+        "in": "query",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "the file id"
+      }
+    },
+    "securitySchemes": {
+      "izmirSignature": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Izmir-Signature",
+        "description": "Not a secret key: an ECDSA signature per request, with X-Izmir-Device, X-Izmir-Time and X-Izmir-Nonce. See the encryption and pairing protocol."
+      }
+    }
+  }
+}

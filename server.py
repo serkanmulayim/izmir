@@ -1,0 +1,525 @@
+"""Izmir's HTTP API for apps (message bodies, titles and files end-to-end encrypted).
+
+One listener per Hermes gateway (the ``Hub``), shared by every profile that enables Izmir: the first profile's
+adapter opens the port, the others join it. Devices pair once per deployment; each profile keeps its own
+conversations in its own Hermes home and is reached under ``/v1/p/<profile>/``. Only chat functions exist.
+Serves HTTPS only, with its own certificate that apps pin through the pairing QR. Binds to 127.0.0.1 by
+default. Spec: docs/chapters/api.md and docs/chapters/encryption-and-pairing-protocol.md.
+"""
+
+import asyncio
+import json
+import logging
+import re
+import sys
+import time
+import types
+from pathlib import Path
+from collections import deque
+from typing import Any, Awaitable, Callable, Optional
+
+from aiohttp import web
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from . import crypto
+from .openapi import ROUTES
+from .store import Store
+
+logger = logging.getLogger(__name__)
+
+PROTOCOL_VERSION = 1  # newest protocol this Izmir speaks; bumped on incompatible wire changes
+PROTOCOL_MIN = 1  # oldest protocol an app may still use
+PROTOCOL_DEPRECATED: tuple[int, ...] = ()  # still served, but apps should update (they show a notice)
+PROTOCOL_HEADER = "X-Izmir-Protocol"  # the protocol an app speaks, sent on every call
+DEVICE_HEADER = "X-Izmir-Device"  # signed calls: the device id from pairing
+TIME_HEADER = "X-Izmir-Time"  # signed calls: Unix time in seconds when the app sent it
+NONCE_HEADER = "X-Izmir-Nonce"  # signed calls: a random value used once
+SIGNATURE_HEADER = "X-Izmir-Signature"  # HMAC of a request (from the app) or of an answer (from Izmir)
+UNSIGNED_PATHS = tuple(r.path for r in ROUTES if not r.signed)  # the only requests without signing
+HUB_VERSION = 1  # interface between the shared hub and each profile's plugin copy
+HUB_MODULE = "_izmir_hub"  # sys.modules key: each profile has its own copy of this plugin, the hub is shared
+MAX_BODY_BYTES = 256 * 1024  # request body limit for JSON calls
+MAX_FILE_BYTES = 25 * 1024 * 1024  # largest file an app may upload (plain size)
+# Largest encrypted upload: the plain limit plus IV and tag of every 64 KB chunk.
+MAX_BLOB_BYTES = MAX_FILE_BYTES + (MAX_FILE_BYTES // crypto.CHUNK_BYTES + 1) * (crypto.IV_BYTES + crypto.TAG_BYTES)
+MAX_TEXT_CHARS = 100_000  # longest message an app may send
+MAX_WAIT_S = 600  # longest sync long-poll (apps in the background wait minutes, answered at once on news)
+TYPING_TTL_S = 8.0  # a typing signal is shown this long unless renewed
+PAIR_LIMIT = (10, 60.0)  # at most 10 pairing attempts per 60 s, from anywhere
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")  # client-chosen message and conversation ids
+
+def _plugin_version() -> str:
+    """Izmir's version from plugin.yaml (shown to apps in /v1/health)."""
+    try:
+        text = (Path(__file__).resolve().parent / "plugin.yaml").read_text()
+        return next(line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("version:"))
+    except (OSError, StopIteration):
+        return ""
+
+
+IZMIR_VERSION = _plugin_version()  # e.g. "0.1.0"
+
+# Request key for the authenticated device. A plain string on purpose: every profile loads its own copy of this
+# module, and the hub (from one copy) hands requests to profile APIs from other copies; an AppKey object would
+# differ per copy.
+DEVICE_KEY = "izmir.device"
+BODY_KEY = "izmir.body"  # request key: the body bytes the signature check read (handlers use these)
+
+
+class ProfileApi:
+    """The chat API of one Hermes profile: its store, its long-polls and its typing state."""
+
+    def __init__(self, profile: str, store: Store, name: str, on_message: Callable[[dict[str, Any]], Awaitable[None]],
+                 commands: Callable[[], list[dict[str, str]]],
+                 on_card: Callable[[str, str], Awaitable[tuple[int, str]]],
+                 on_deleted: Callable[[str], Awaitable[bool]]) -> None:
+        self.profile = profile  # profile id used in URLs ("default" for the main profile)
+        self.store = store  # this profile's database
+        self.name = name  # shown in the app
+        self._on_message = on_message  # hands a new user message to the adapter (runs in the profile's scope)
+        self._commands = commands  # slash commands for the app's autocomplete
+        self._on_card = on_card  # answers a card: (message id, value) → (HTTP status, error text or "")
+        self._on_deleted = on_deleted  # deletes Hermes's sessions of a deleted chat; False = busy, retried later
+        self._changed = asyncio.Event()  # set whenever new sync events exist
+        self._typing: dict[str, float] = {}  # conversation id → typing shown until (epoch s)
+        self.closed = False  # profile left the hub: wake and end long-polls
+
+    def notify(self) -> None:
+        """New events exist: wake every waiting sync call."""
+        self._changed.set()
+
+    def typing(self, conversation_id: str) -> None:
+        """Show 'typing' in a conversation for a few seconds."""
+        self._typing[conversation_id] = time.time() + TYPING_TTL_S
+        self.notify()
+
+    def stop_typing(self, conversation_id: str) -> None:
+        """Hide 'typing' (a reply arrived)."""
+        self._typing.pop(conversation_id, None)
+
+    def close(self) -> None:
+        """Stop serving: end waiting long-polls."""
+        self.closed = True
+        self._changed.set()
+
+    def summary(self) -> dict[str, Any]:
+        """Row for GET /v1/profiles."""
+        return {"id": self.profile, "name": self.name}
+
+    # -- handlers (called by the hub after authentication) ---------------------------------
+
+    async def commands(self, request: web.Request) -> web.Response:
+        """The profile's slash commands, for the app's suggestions."""
+        return web.json_response({"commands": self._commands()})
+
+    async def rename_conversation(self, request: web.Request) -> web.Response:
+        """Rename a conversation: {title: envelope} (1-60 characters after trimming)."""
+        body = await _json(request)
+        conversation_id = request.match_info["item_id"]
+        try:
+            title = self.store.open_title(conversation_id, body.get("title"))
+        except crypto.CryptoError:
+            return _error(400, "bad_enc", "title is not a valid envelope for this conversation.")
+        if not title.strip():
+            return _error(400, "bad_title", "title must be 1-60 characters.")
+        row = self.store.rename_conversation(conversation_id, title)
+        if row is None:
+            return _error(404, "not_found", "No such conversation.")
+        self.notify()
+        return web.json_response({"conversation": row})
+
+    async def delete_conversation(self, request: web.Request) -> web.Response:
+        """Delete a conversation and everything Izmir keeps for it."""
+        conversation_id = request.match_info["item_id"]
+        if not ID_RE.match(conversation_id) or not self.store.delete_conversation(conversation_id):
+            return _error(404, "not_found", "No such conversation.")
+        self.stop_typing(conversation_id)
+        self.notify()
+        hermes_done = await self._on_deleted(conversation_id)
+        return web.json_response({"hermes_session": "deleted" if hermes_done else "pending"})
+
+    async def upload(self, request: web.Request) -> web.Response:
+        """Store an encrypted file from the app (raw body; ids in the query); returns {file: {id, size}}.
+
+        The file becomes part of a message only when a following POST …/messages names it in its encrypted body
+        (with the file key). Izmir cannot read it before that.
+        """
+        conversation_id, file_id = request.query.get("conversation_id", ""), request.query.get("id", "")
+        if not ID_RE.match(conversation_id) or not ID_RE.match(file_id):
+            return _error(400, "bad_id", "conversation_id and id must be 8-64 characters [A-Za-z0-9_-].")
+        if self.store.is_deleted(conversation_id):
+            return _error(410, "deleted", "This conversation was deleted; start a new one.")
+        if self.store.file(file_id) is not None:
+            return _error(409, "exists", "A file with this id exists; choose a new id.")
+        data = request[BODY_KEY]  # read whole (and size-checked) by the signature check
+        if len(data) < crypto.IV_BYTES + crypto.TAG_BYTES:
+            return _error(400, "empty", "The upload is not an encrypted file.")
+        row = self.store.put_blob(conversation_id, file_id, data)
+        return web.json_response({"file": row})
+
+    async def send(self, request: web.Request) -> web.Response:
+        """Store a user message (idempotent on its id) and hand it to Hermes.
+
+        Body: {id, conversation_id, type: text|file, enc: envelope}. The envelope holds {text} or, for a file,
+        {file_id, key, name, mime, size, caption, voice}.
+        """
+        body = await _json(request)
+        message_id, conversation_id = str(body.get("id") or ""), str(body.get("conversation_id") or "")
+        mtype = str(body.get("type") or "")
+        if not ID_RE.match(message_id) or not ID_RE.match(conversation_id):
+            return _error(400, "bad_id", "id and conversation_id must be 8-64 characters [A-Za-z0-9_-].")
+        if mtype not in ("text", "file"):
+            return _error(400, "bad_type", "type must be text or file.")
+        existing = self.store.message_wire(message_id)
+        if existing is not None:  # a retry of a message already stored
+            return web.json_response({"message": existing})
+        if self.store.is_deleted(conversation_id):
+            return _error(410, "deleted", "This conversation was deleted; start a new one.")
+        try:
+            plain = self.store.open_body(conversation_id, message_id, "user", mtype, body.get("enc"))
+        except crypto.CryptoError:
+            return _error(400, "bad_enc", "enc is not a valid envelope for this message (or its key is unknown).")
+        payload, problem = _user_payload(self.store, conversation_id, mtype, plain)
+        if problem:
+            return _error(400, problem[0], problem[1])
+        message, created = self.store.add_message(message_id, conversation_id, "user", mtype, payload, "sent")
+        if created:
+            self.notify()
+            # Schedules delivery in the profile's scope; does not wait for Hermes.
+            await self._on_message(self.store.plain(message))
+        return web.json_response({"message": message})
+
+    async def sync(self, request: web.Request) -> web.Response:
+        """Events after ``cursor``; waits up to ``wait`` seconds for new ones. ``cursor=-1``: only the latest cursor."""
+        try:
+            cursor = int(request.query.get("cursor", "0"))
+            wait = min(MAX_WAIT_S, max(0, int(request.query.get("wait", "0"))))
+        except ValueError:
+            return _error(400, "bad_query", "cursor and wait must be integers.")
+        if cursor < 0:  # a client that only wants news from now on (e.g. a background notifier)
+            return web.json_response({"events": [], "cursor": self.store.last_seq(), "more": False, "typing": []})
+        deadline = time.monotonic() + wait
+        while True:
+            self._changed.clear()
+            events = self.store.events_after(cursor)
+            remaining = deadline - time.monotonic()
+            if events or remaining <= 0 or self.closed:
+                break
+            try:
+                await asyncio.wait_for(self._changed.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                pass
+        now = time.time()
+        typing = [c for c, until in self._typing.items() if until > now]
+        return web.json_response({"events": events, "cursor": events[-1]["seq"] if events else cursor,
+                                  "more": len(events) >= 500, "typing": typing})
+
+    async def answer_card(self, request: web.Request) -> web.Response:
+        """Answer an approval or clarify card with one of its option values (or "other")."""
+        body = await _json(request)
+        value = body.get("value")
+        if not isinstance(value, str) or not value or len(value) > 64:
+            return _error(400, "bad_value", "value must be one of the card's option values.")
+        message_id = request.match_info["item_id"]
+        status, problem = await self._on_card(message_id, value)
+        if status != 200:
+            return _error(status, {404: "not_found", 409: "card_closed", 403: "not_allowed"}.get(status, "bad_value"),
+                          problem)
+        self.notify()
+        return web.json_response({"message": self.store.message_wire(message_id)})
+
+    async def download(self, request: web.Request) -> web.StreamResponse:
+        """A file's encrypted bytes (the key is in the message that announced it)."""
+        row = self.store.file(request.match_info["item_id"])
+        if row is None:
+            return _error(404, "not_found", "No such file.")
+        # Whole body in memory (at most the file limit): the answer signature covers it.
+        return web.Response(body=Path(row["path"]).read_bytes(), content_type="application/octet-stream")
+
+
+class Hub:
+    """The one listener of a gateway: authentication, pairing, the profile list and routing to profiles."""
+
+    version = HUB_VERSION  # checked by profiles joining an existing hub
+
+    def __init__(self, devices: Store) -> None:
+        self.devices = devices  # deployment-wide devices and pairing codes
+        self.profiles: dict[str, ProfileApi] = {}  # profile id → its API (profiles currently served)
+        self._pair_attempts: deque[float] = deque()  # times of recent pairing attempts
+        self._runner: Optional[web.AppRunner] = None  # running server
+        self.host, self.requested_port = "", 0  # where it listens
+
+    # -- lifecycle ---------------------------------------------------------------------
+
+    def app(self) -> web.Application:
+        """The aiohttp application."""
+        # aiohttp's limit covers whole bodies; uploads need room for files, JSON calls are capped in _json().
+        app = web.Application(client_max_size=MAX_BLOB_BYTES + 64 * 1024, middlewares=[self._auth])
+        # The routes come from the API description (openapi.py), so the published spec always matches them.
+        for route in ROUTES:
+            handler = self._route(route.handler) if route.path.startswith("/v1/p/") else getattr(self, route.handler)
+            app.router.add_route(route.method, route.path, handler)
+        return app
+
+    async def start(self, host: str, port: int) -> None:
+        """Listen on host:port."""
+        self.host, self.requested_port = host, port
+        self._runner = web.AppRunner(self.app(), access_log=None)
+        await self._runner.setup()
+        # HTTPS only, with Izmir's own certificate; apps trust exactly that certificate (pinned via the QR).
+        await web.TCPSite(self._runner, host, port, ssl_context=self.devices.keyring.tls_context()).start()
+
+    @property
+    def port(self) -> int:
+        """Port actually bound (differs from the requested one only for port 0)."""
+        return int(self._runner.addresses[0][1]) if self._runner and self._runner.addresses else 0
+
+    @property
+    def running(self) -> bool:
+        """True while listening."""
+        return self._runner is not None
+
+    async def stop(self) -> None:
+        """Stop listening and close the device store."""
+        for api in self.profiles.values():
+            api.close()
+        if self._runner:
+            await self._runner.cleanup()
+            self._runner = None
+        self.devices.close()
+
+    def add(self, api: ProfileApi) -> None:
+        """Start serving a profile."""
+        self.profiles[api.profile] = api
+
+    def remove(self, api: ProfileApi) -> bool:
+        """Stop serving a profile; returns True when no profile is left."""
+        if self.profiles.get(api.profile) is api:
+            del self.profiles[api.profile]
+        api.close()
+        return not self.profiles
+
+    # -- auth and routing ------------------------------------------------------------------
+
+    @web.middleware
+    async def _auth(self, request: web.Request, handler):
+        """Check the app's protocol, then (except for health and pair) the request signature; sign the response."""
+        problem = _protocol_problem(request.headers.get(PROTOCOL_HEADER, "")) if request.path != "/v1/health" else None
+        if request.path in UNSIGNED_PATHS:
+            return _headers(_error(426, *problem) if problem else await _run(handler, request))
+        nonce = request.headers.get(NONCE_HEADER, "")
+        if problem:
+            response = _error(426, *problem)
+        else:
+            device, refusal = await self._check(request, nonce)
+            if refusal is None:
+                self.devices.mark_seen(device["id"])
+                request[DEVICE_KEY] = device
+            response = refusal or await _run(handler, request)
+        # Every response to a signed path is signed with Izmir's pairing key (its public half is in the QR).
+        body = response.body if isinstance(response.body, bytes) else b""
+        response.headers[SIGNATURE_HEADER] = crypto.ecdsa_sign(
+            self.devices.keyring.static, crypto.response_string(nonce, response.status, body))
+        return _headers(response)
+
+    async def _check(self, request: web.Request, nonce: str) -> tuple[Optional[dict[str, Any]], Optional[web.Response]]:
+        """(device, None) when the call is signed by a paired device, fresh, new and not revoked; otherwise
+        (device or None, the refusal)."""
+        h = request.headers
+        device_id, timestamp, signature = h.get(DEVICE_HEADER, ""), h.get(TIME_HEADER, ""), h.get(SIGNATURE_HEADER, "")
+        if not (device_id and timestamp.isdigit() and 16 <= len(nonce) <= 64 and signature):
+            return None, _error(401, "unauthorized", "Calls must be signed by a paired device.")
+        device = self.devices.device(device_id)
+        if device is None:
+            return None, _error(401, "unauthorized", "Unknown device; pair it again.")
+        limit = MAX_BLOB_BYTES if request.method == "POST" and request.path.endswith("/files") else MAX_BODY_BYTES
+        too_big = _error(413, "too_big", f"Too big: files can be at most {MAX_FILE_BYTES // (1024 * 1024)} MB.")
+        if request.content_length is not None and request.content_length > limit:
+            return device, too_big
+        # Read to the end: one read() returns only what has arrived so far (a large file comes in many chunks).
+        chunks, total = [], 0
+        async for chunk in request.content.iter_chunked(64 * 1024):
+            total += len(chunk)
+            if total > limit:
+                return device, too_big
+            chunks.append(chunk)
+        body = request[BODY_KEY] = b"".join(chunks)
+        text = crypto.request_string(request.method, request.raw_path, timestamp, nonce, body)
+        if not crypto.ecdsa_ok(device["sign_public"], text, signature):
+            return device, _error(401, "bad_signature", "The request signature does not match.")
+        if device["revoked"]:
+            return device, _error(401, "unauthorized", "This device was revoked; pair it again.")
+        now = time.time()
+        if abs(now - int(timestamp)) > crypto.REQUEST_WINDOW_S:
+            return device, web.json_response({"error": {"code": "bad_time", "message": "The phone's clock differs "
+                                              "from this Izmir's by more than 5 minutes."}, "server_time": int(now)},
+                                             status=401)
+        if not self.devices.use_nonce(device["id"], nonce):
+            return device, _error(401, "replayed", "This request was already received.")
+        return device, None
+
+    def _route(self, method: str):
+        """Handler that forwards to the named method of the requested profile's API."""
+        async def handle(request: web.Request) -> web.StreamResponse:
+            api = self.profiles.get(request.match_info["profile"])
+            if api is None:
+                return _error(404, "unknown_profile", "No such profile here, or it is not running Izmir.")
+            return await getattr(api, method)(request)
+        return handle
+
+    # -- handlers ----------------------------------------------------------------------------
+
+    async def health(self, request: web.Request) -> web.Response:
+        """Liveness, Izmir's version and the protocols it serves (no auth, reveals nothing private)."""
+        return web.json_response({"server": "izmir", "version": IZMIR_VERSION, "protocol": {
+            "min": PROTOCOL_MIN, "max": PROTOCOL_VERSION, "deprecated": list(PROTOCOL_DEPRECATED)}})
+
+    async def pair(self, request: web.Request) -> web.Response:
+        """Pairing handshake: {epk, box} → {epk, box} (docs/chapters/encryption-and-pairing-protocol.md#4-pairing).
+
+        The request box (code, device name, the device's two public keys) is sealed to the server's static key
+        from the QR, so only this server can read it. The answer box (device id, current KEK id, every KEK
+        wrapped to the device's key-agreement key) is sealed with both ECDH secrets.
+        """
+        now = time.monotonic()
+        while self._pair_attempts and now - self._pair_attempts[0] > PAIR_LIMIT[1]:
+            self._pair_attempts.popleft()
+        if len(self._pair_attempts) >= PAIR_LIMIT[0]:
+            return _error(429, "rate_limited", "Too many pairing attempts; wait a minute.")
+        self._pair_attempts.append(now)
+        body = await _json(request)
+        keyring = self.devices.keyring
+        app_epk = str(body.get("epk") or "")
+        try:
+            app_public = crypto.load_public(crypto.b64d(app_epk))
+            es = crypto.ecdh(keyring.static, app_public)
+            req = json.loads(crypto.unseal(crypto.pair_req_key(es), crypto.b64d(str(body.get("box") or "")),
+                                           crypto.pair_req_aad(app_epk)))
+            code, device_name = str(req["code"]), str(req.get("device_name") or "device")
+            agree_public, sign_public = crypto.b64d(str(req["agree_key"])), crypto.b64d(str(req["sign_key"]))
+            crypto.load_public(agree_public), crypto.load_public(sign_public)  # valid P-256 points
+        except (crypto.CryptoError, ValueError, KeyError, TypeError):
+            return _error(400, "bad_pairing", "Could not read the pairing request. Run `hermes izmir pair` and "
+                                              "scan the new code.")
+        device_id = self.devices.redeem_pair_code(code, device_name)
+        if device_id is None:
+            self.devices.count_failed_guess()
+            return _error(403, "bad_code", "Unknown or expired code. Run `hermes izmir pair` for a new one.")
+        self.devices.set_device_keys(device_id, agree_public, sign_public)
+        server_eph = ec.generate_private_key(ec.SECP256R1())
+        server_epk = crypto.b64e(crypto.public_bytes(server_eph))
+        resp_key = crypto.pair_resp_key(es, crypto.ecdh(server_eph, app_public))
+        payload = {"device_id": device_id, **self._wrapped_keys(device_id, agree_public)}
+        box = crypto.seal(resp_key, json.dumps(payload).encode(), crypto.pair_resp_aad(app_epk, server_epk))
+        logger.info("izmir: paired device %s (%s)", device_id[:8], device_name[:40])
+        return web.json_response({"epk": server_epk, "box": crypto.b64e(box)})
+
+    def _wrapped_keys(self, device_id: str, agree_public: bytes) -> dict[str, Any]:
+        """{current, epk, keys: [{id, key}]}: every KEK, locked to one device's key-agreement key."""
+        keyring = self.devices.keyring
+        wrapped = crypto.wrap_keks_for(agree_public, device_id, [(i, keyring.get(i)) for i in keyring.ids()])
+        return {"current": keyring.current()[0], **wrapped}
+
+    async def keys(self, request: web.Request) -> web.Response:
+        """All KEKs for this device (after a rotation, or for a message with an unknown key id)."""
+        device = request[DEVICE_KEY]
+        return web.json_response(self._wrapped_keys(device["id"], device["agree_public"]))
+
+    async def list_profiles(self, request: web.Request) -> web.Response:
+        """Profiles currently served (Izmir enabled and the gateway running them)."""
+        return web.json_response({"profiles": [a.summary() for a in self._sorted()]})
+
+    def _sorted(self) -> list[ProfileApi]:
+        """Profiles with "default" first, then by name."""
+        return sorted(self.profiles.values(), key=lambda a: (a.profile != "default", a.name.lower()))
+
+
+def shared_hub() -> Optional[Any]:
+    """The gateway's hub if one runs (shared across this plugin's per-profile copies via sys.modules)."""
+    holder = sys.modules.get(HUB_MODULE)
+    return getattr(holder, "hub", None) if holder else None
+
+
+def set_shared_hub(hub: Optional[Hub]) -> None:
+    """Publish (or clear) the gateway's hub."""
+    holder = sys.modules.setdefault(HUB_MODULE, types.ModuleType(HUB_MODULE))
+    holder.hub = hub
+
+
+def _protocol_problem(header: str) -> Optional[tuple[str, str]]:
+    """(error code, message) when the app's protocol is not served here; None when it is."""
+    try:
+        version = int(header)
+    except ValueError:
+        return "bad_protocol", f"Send the {PROTOCOL_HEADER} header with the protocol the app speaks."
+    if version < PROTOCOL_MIN:
+        return "app_outdated", "This app is too old for this Izmir. Update the app."
+    if version > PROTOCOL_VERSION:
+        return "server_outdated", ("This Izmir is too old for this app. Update Izmir on the Hermes machine: "
+                                   "hermes plugins update izmir, then hermes gateway restart.")
+    return None
+
+
+def _user_payload(store: Store, conversation_id: str, mtype: str,
+                  plain: dict[str, Any]) -> tuple[dict[str, Any], Optional[tuple[str, str]]]:
+    """Check a decrypted user message body; returns (clean body, None) or ({}, (error code, message))."""
+    text = plain.get("text") if mtype == "text" else plain.get("caption", "")
+    if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS or (mtype == "text" and not text.strip()):
+        return {}, ("bad_text", f"text must be 1-{MAX_TEXT_CHARS} characters (it may be empty with a file).")
+    if mtype == "text":
+        return {"text": text}, None
+    file_id, key = str(plain.get("file_id") or ""), str(plain.get("key") or "")
+    row = store.file(file_id)
+    if row is None or row["conversation_id"] != conversation_id:
+        return {}, ("bad_file", "Unknown file_id for this conversation; upload it first.")
+    try:
+        if len(crypto.b64d(key)) != crypto.KEY_BYTES:
+            raise ValueError
+    except ValueError:
+        return {}, ("bad_file", "key must be a 256-bit base64url key.")
+    size = plain.get("size")
+    return {"file_id": file_id, "key": key, "name": _safe_name(str(plain.get("name") or "file")),
+            "mime": str(plain.get("mime") or "application/octet-stream")[:100],
+            "size": size if isinstance(size, int) and size >= 0 else 0, "caption": text,
+            "voice": bool(plain.get("voice"))}, None
+
+
+def _safe_name(name: str) -> str:
+    """A file name without folders or control characters (at most 120 characters)."""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    return "".join(ch for ch in base if ch.isprintable() and ch not in '<>:"|?*')[:120].strip() or "file"
+
+
+async def _json(request: web.Request) -> dict[str, Any]:
+    """Request body as a JSON object (400 otherwise; 413 above the JSON size limit)."""
+    if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
+        raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY_BYTES, actual_size=request.content_length)
+    try:
+        # Signed calls: the bytes the signature check read; pairing: read here.
+        raw = request[BODY_KEY] if BODY_KEY in request else await request.read()
+        body = json.loads(raw)
+    except Exception:
+        raise web.HTTPBadRequest(reason="Body must be JSON.")
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(reason="Body must be a JSON object.")
+    return body
+
+
+async def _run(handler, request: web.Request) -> web.Response:
+    """Run a handler; an aiohttp HTTP exception becomes an ordinary JSON error answer."""
+    try:
+        return await handler(request)
+    except web.HTTPException as exc:
+        return _error(exc.status, "bad_request", exc.reason)
+
+
+def _headers(response: web.Response) -> web.Response:
+    """Add the headers every answer carries."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def _error(status: int, code: str, message: str) -> web.Response:
+    """JSON error response."""
+    return web.json_response({"error": {"code": code, "message": message}}, status=status)

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.env
+.DS_Store
+# Kept local on purpose (same as the app repo).
+CLAUDE.md
+
+personal_garbage/

@@ -1,0 +1,468 @@
+"""Izmir's local store: devices, pairing codes, keys, conversations, messages and the sync event log (SQLite).
+
+Two kinds of database, both opened by the gateway and the ``hermes izmir`` CLI (WAL mode lets them share):
+the deployment database ``<main HERMES_HOME>/plugin-data/izmir/deployment.db`` (devices, pairing codes, KEKs)
+and one per profile, ``<HERMES_HOME>/plugin-data/izmir/chats.db`` (conversations, messages, files, events).
+Message bodies, titles and files are stored encrypted, exactly as apps receive them.
+"""
+
+import hashlib
+import json
+import secrets
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from . import crypto
+
+PAIR_CODE_TTL_S = 300  # a pairing code (and its QR) is valid for 5 minutes
+PAIR_CODE_MAX_ATTEMPTS = 5  # wrong guesses allowed per code before it is burned
+CODE_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"  # no 0/O, 1/I/L, U: easy to read and type
+TITLE_LEN = 60  # conversation title = first characters of its first message
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS devices (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL, last_seen REAL,
+    revoked INTEGER NOT NULL DEFAULT 0, agree_public BLOB, sign_public BLOB);
+CREATE TABLE IF NOT EXISTS nonces (
+    nonce TEXT PRIMARY KEY, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS pair_codes (
+    code_hash TEXT PRIMARY KEY, expires REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, type TEXT NOT NULL,
+    body TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS files (
+    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, size INTEGER NOT NULL, path TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deleted (
+    conversation_id TEXT PRIMARY KEY, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS hermes_delete_pending (
+    conversation_id TEXT PRIMARY KEY, since REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL);
+"""
+
+
+def sha256_hex(value: str) -> str:
+    """Hex SHA-256 of a string (pairing codes are stored only as hashes)."""
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def normalize_code(code: str) -> str:
+    """Upper-case code without separators or spaces."""
+    return "".join(ch for ch in code.upper() if ch.isalnum())
+
+
+def data_dir() -> Path:
+    """This profile's Izmir folder (created on first use): its conversations, messages and files."""
+    from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+    return mkdir_under_hermes_home(get_hermes_home() / "plugin-data" / "izmir")
+
+
+def _root_home(home: Path) -> Path:
+    """The deployment's main Hermes home: profiles live in ``<root>/profiles/<name>``."""
+    return home.parent.parent if home.parent.name == "profiles" else home
+
+
+def profile_id() -> str:
+    """Id of the active profile in URLs: its folder name, or "default" for the main home."""
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+    return home.name if home.parent.name == "profiles" else "default"
+
+
+def deployment_dir() -> Path:
+    """The deployment-wide Izmir folder (paired devices, pairing codes), shared by all profiles."""
+    from hermes_constants import get_hermes_home
+    path = _root_home(get_hermes_home()) / "plugin-data" / "izmir"
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o700)
+    return path
+
+
+DEPLOYMENT_DB = "deployment.db"  # devices, pairing codes and KEKs
+CHATS_DB = "chats.db"  # one profile's conversations
+
+
+def devices_store() -> "Store":
+    """The deployment's device, pairing-code and key database (with its Keyring)."""
+    return Store(deployment_dir() / DEPLOYMENT_DB, deployment=True)
+
+
+def chats_store(keyring: "crypto.Keyring") -> "Store":
+    """This profile's conversation database, encrypting with the deployment's keys."""
+    return Store(data_dir() / CHATS_DB, keyring=keyring)
+
+
+def load_shared_config() -> Optional[dict[str, Any]]:
+    """The deployment-wide settings {host, port, app_address}, or None if not set up yet."""
+    path = deployment_dir() / "config.json"
+    try:
+        data = json.loads(path.read_text())
+        return {"host": str(data["host"]), "port": int(data["port"]),
+                "app_address": str(data.get("app_address") or "")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_shared_config(host: str, port: int, app_address: Optional[str] = None) -> None:
+    """Write the deployment-wide settings (used by every profile); ``app_address`` None keeps the saved one."""
+    path = deployment_dir() / "config.json"
+    if app_address is None:
+        app_address = (load_shared_config() or {}).get("app_address", "")
+    path.write_text(json.dumps({"host": host, "port": port, "app_address": app_address}, indent=2) + "\n")
+    path.chmod(0o600)
+
+
+class Store:
+    """Thread-safe access to one profile's Izmir database."""
+
+    def __init__(self, path: Path, keyring: Optional["crypto.Keyring"] = None, deployment: bool = False) -> None:
+        self.path = path  # database file
+        self.files_dir = path.parent / "blobs"  # encrypted attachments
+        self.files_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()  # one writer at a time inside this process
+        self._nonces_swept = 0.0  # when expired request nonces were last deleted
+        self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)  # autocommit
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA busy_timeout=5000")
+        retired = self._retire_old_devices()
+        self._db.executescript(_SCHEMA)
+        path.chmod(0o600)
+        # The deployment database owns the keys; a profile database borrows them.
+        self.keyring = crypto.Keyring(path.parent, self._db, self._lock) if deployment else keyring
+        if retired and deployment:
+            self.keyring.rotate()  # devices paired the old way are revoked: new messages get a new KEK
+
+    def close(self) -> None:
+        """Close the database."""
+        self._db.close()
+
+    def _retire_old_devices(self) -> int:
+        """Rebuild a devices table from before hardware-held device keys; its devices are kept as revoked (they
+        pair again). Returns how many were revoked."""
+        columns = [r["name"] for r in self._db.execute("PRAGMA table_info(devices)")]
+        if not columns or "sign_public" in columns:
+            return 0
+        active = self._db.execute("SELECT COUNT(*) FROM devices WHERE revoked = 0").fetchone()[0]
+        self._db.executescript("""
+            BEGIN;
+            CREATE TABLE devices_new (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL, last_seen REAL,
+                revoked INTEGER NOT NULL DEFAULT 0, agree_public BLOB, sign_public BLOB);
+            INSERT INTO devices_new (id, name, created, last_seen, revoked)
+                SELECT id, name, created, last_seen, 1 FROM devices;
+            DROP TABLE devices;
+            ALTER TABLE devices_new RENAME TO devices;
+            COMMIT;""")
+        return active
+
+    # -- pairing and devices -----------------------------------------------------
+
+    def new_pair_code(self) -> str:
+        """Create a single-use pairing code (XXXX-XXXX, about 39 bits) and store only its hash."""
+        raw = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+        with self._lock:
+            self._db.execute("DELETE FROM pair_codes WHERE expires < ?", (time.time(),))
+            self._db.execute("INSERT INTO pair_codes (code_hash, expires) VALUES (?, ?)",
+                             (sha256_hex(raw), time.time() + PAIR_CODE_TTL_S))
+        return f"{raw[:4]}-{raw[4:]}"
+
+    def redeem_pair_code(self, code: str, device_name: str) -> Optional[str]:
+        """Use a code: on success delete it and return the new device's id; None if invalid or expired."""
+        code_hash = sha256_hex(normalize_code(code))
+        with self._lock:
+            row = self._db.execute("SELECT expires FROM pair_codes WHERE code_hash = ?", (code_hash,)).fetchone()
+            if row is None or row["expires"] < time.time():
+                return None
+            self._db.execute("DELETE FROM pair_codes WHERE code_hash = ?", (code_hash,))
+            device_id = uuid.uuid4().hex
+            self._db.execute("INSERT INTO devices (id, name, created) VALUES (?, ?, ?)",
+                             (device_id, device_name[:80] or "device", time.time()))
+        return device_id
+
+    def count_failed_guess(self) -> None:
+        """A wrong code was tried: every open code loses one attempt; burned codes are deleted."""
+        with self._lock:
+            self._db.execute("UPDATE pair_codes SET attempts = attempts + 1")
+            self._db.execute("DELETE FROM pair_codes WHERE attempts >= ?", (PAIR_CODE_MAX_ATTEMPTS,))
+
+    def set_device_keys(self, device_id: str, agree_public: bytes, sign_public: bytes) -> None:
+        """Keep a device's public keys from pairing: key agreement (KEKs are wrapped to it) and signing (its calls)."""
+        with self._lock:
+            self._db.execute("UPDATE devices SET agree_public = ?, sign_public = ? WHERE id = ?",
+                             (agree_public, sign_public, device_id))
+
+    def device(self, device_id: str) -> Optional[dict[str, Any]]:
+        """A paired device {id, name, revoked, agree_public, sign_public}, or None (unknown, or pairing not
+        finished)."""
+        row = self._db.execute("SELECT id, name, revoked, agree_public, sign_public FROM devices WHERE id = ? "
+                               "AND sign_public IS NOT NULL", (device_id,)).fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "revoked": bool(row["revoked"]), "agree_public": bytes(row["agree_public"]),
+                "sign_public": bytes(row["sign_public"])}
+
+    def mark_seen(self, device_id: str) -> None:
+        """Remember when a device last made a valid call."""
+        with self._lock:
+            self._db.execute("UPDATE devices SET last_seen = ? WHERE id = ?", (time.time(), device_id))
+
+    def use_nonce(self, device_id: str, nonce: str) -> bool:
+        """Record a request nonce; False if this device already used it (a replay). Expired ones are dropped."""
+        now = time.time()
+        with self._lock:
+            if now - self._nonces_swept > 60:
+                self._db.execute("DELETE FROM nonces WHERE expires < ?", (now,))
+                self._nonces_swept = now
+            try:
+                self._db.execute("INSERT INTO nonces (nonce, expires) VALUES (?, ?)",
+                                 (f"{device_id}|{nonce}", now + 2 * crypto.REQUEST_WINDOW_S))
+            except sqlite3.IntegrityError:
+                return False
+        return True
+
+    def devices(self) -> list[dict[str, Any]]:
+        """All devices, newest first."""
+        rows = self._db.execute("SELECT id, name, created, last_seen, revoked FROM devices ORDER BY created DESC")
+        return [dict(r) for r in rows]
+
+    def revoke_device(self, device_id_prefix: str) -> int:
+        """Revoke devices whose id starts with the given prefix and start a new KEK; returns how many."""
+        with self._lock:
+            cur = self._db.execute("UPDATE devices SET revoked = 1 WHERE id LIKE ? AND revoked = 0",
+                                   (device_id_prefix + "%",))
+        if cur.rowcount:
+            self.keyring.rotate()  # the revoked device cannot read anything new, even if it gets the ciphertext
+        return cur.rowcount
+
+    # -- conversations and messages ----------------------------------------------
+
+    def _event(self, kind: str, data: dict[str, Any]) -> int:
+        """Append one sync event (caller holds the lock); returns its sequence number."""
+        cur = self._db.execute("INSERT INTO events (kind, data, created) VALUES (?, ?, ?)",
+                               (kind, json.dumps(data), time.time()))
+        return int(cur.lastrowid)
+
+    # -- encryption helpers (the profile database holds only sealed bodies and titles) ----------
+
+    def _seal_title(self, conversation_id: str, title: str) -> str:
+        """A title envelope as stored (JSON text)."""
+        kek_id, kek = self.keyring.current()
+        env = crypto.seal_envelope(kek_id, kek, title.encode(), lambda k: crypto.title_aad(conversation_id, k))
+        return json.dumps(env)
+
+    def open_title(self, conversation_id: str, env: Any) -> str:
+        """Plain text of a title envelope."""
+        return crypto.open_envelope(env, self.keyring.get, lambda k: crypto.title_aad(conversation_id, k)).decode()
+
+    def _seal_body(self, conversation_id: str, message_id: str, sender: str, mtype: str, body: dict) -> str:
+        """A message body envelope as stored (JSON text)."""
+        kek_id, kek = self.keyring.current()
+        env = crypto.seal_json(kek_id, kek, body,
+                               lambda k: crypto.msg_aad(conversation_id, message_id, sender, mtype, k))
+        return json.dumps(env)
+
+    def open_body(self, conversation_id: str, message_id: str, sender: str, mtype: str, env: Any) -> dict:
+        """Plain body of a message envelope (CryptoError if it does not belong to this message)."""
+        body = crypto.open_json(env, self.keyring.get,
+                                lambda k: crypto.msg_aad(conversation_id, message_id, sender, mtype, k))
+        if not isinstance(body, dict):
+            raise crypto.CryptoError("body is not an object")
+        return body
+
+    def _plain(self, message: dict[str, Any]) -> dict[str, Any]:
+        """A wire message with its body decrypted (for the adapter; never sent)."""
+        body = self.open_body(message["conversation_id"], message["id"], message["sender"], message["type"],
+                              message["enc"])
+        return {**{k: v for k, v in message.items() if k != "enc"}, "body": body}
+
+    def _conversation_out(self, row: sqlite3.Row) -> dict[str, Any]:
+        """Wire form of a conversation row (title as an envelope)."""
+        return {"id": row["id"], "title": json.loads(row["title"]), "created": row["created"],
+                "updated": row["updated"]}
+
+    def _touch_conversation(self, conversation_id: str, title_hint: str) -> None:
+        """Create the conversation on first use or bump its update time (caller holds the lock)."""
+        now = time.time()
+        row = self._db.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        if row is None:
+            title = " ".join(title_hint.split())[:TITLE_LEN] or "New chat"
+            self._db.execute("INSERT INTO conversations (id, title, created, updated) VALUES (?, ?, ?, ?)",
+                             (conversation_id, self._seal_title(conversation_id, title), now, now))
+        else:
+            self._db.execute("UPDATE conversations SET updated = ? WHERE id = ?", (now, conversation_id))
+        row = self._db.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        self._event("conversation", self._conversation_out(row))
+
+    def add_message(self, message_id: str, conversation_id: str, sender: str, mtype: str,
+                    body: dict[str, Any], status: str) -> tuple[dict[str, Any], bool]:
+        """Store a message once (ids are idempotency keys), encrypted; returns (wire message, created_now)."""
+        with self._lock:
+            existing = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            if existing is not None:
+                return _message_out(existing), False
+            self._touch_conversation(conversation_id, str(body.get("text") or body.get("name") or ""))
+            now = time.time()
+            self._db.execute(
+                "INSERT INTO messages (id, conversation_id, sender, type, body, status, created) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (message_id, conversation_id, sender, mtype,
+                 self._seal_body(conversation_id, message_id, sender, mtype, body), status, now))
+            row = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            message = _message_out(row)
+            self._event("message", message)
+        return message, True
+
+    def set_status(self, message_id: str, status: str) -> None:
+        """Change a message's delivery status and log it for sync."""
+        with self._lock:
+            row = self._db.execute("SELECT conversation_id, status FROM messages WHERE id = ?",
+                                   (message_id,)).fetchone()
+            if row is None or row["status"] == status:
+                return
+            self._db.execute("UPDATE messages SET status = ? WHERE id = ?", (status, message_id))
+            self._event("status", {"message_id": message_id, "conversation_id": row["conversation_id"],
+                                   "status": status})
+
+    def update_body(self, message_id: str, body: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Replace a message's body (e.g. a card was answered), re-encrypted, and log the new version for sync."""
+        with self._lock:
+            row = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            if row is None:
+                return None
+            sealed = self._seal_body(row["conversation_id"], message_id, row["sender"], row["type"], body)
+            self._db.execute("UPDATE messages SET body = ? WHERE id = ?", (sealed, message_id))
+            message = _message_out(self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
+            self._event("message", message)
+        return message
+
+    def message_wire(self, message_id: str) -> Optional[dict[str, Any]]:
+        """One message as apps receive it (body encrypted), or None."""
+        row = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+        return _message_out(row) if row else None
+
+    def message(self, message_id: str) -> Optional[dict[str, Any]]:
+        """One message with its body decrypted, or None."""
+        wire = self.message_wire(message_id)
+        return self._plain(wire) if wire else None
+
+    def plain(self, wire: dict[str, Any]) -> dict[str, Any]:
+        """A wire message with its body decrypted."""
+        return self._plain(wire)
+
+    def undelivered(self) -> list[dict[str, Any]]:
+        """User messages never handed to Hermes (e.g. the gateway stopped first), oldest first, decrypted."""
+        rows = self._db.execute("SELECT * FROM messages WHERE sender = 'user' AND status = 'sent' ORDER BY created")
+        return [self._plain(_message_out(r)) for r in rows]
+
+    def delete_conversation(self, conversation_id: str) -> bool:
+        """Delete a conversation with its messages, files and sync history; later messages for it are dropped.
+
+        Leaves one ``conversation_deleted`` event so every app removes it. Returns False if it did not exist.
+        """
+        with self._lock:
+            if self._db.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone() is None:
+                return False
+            paths = [r["path"] for r in self._db.execute("SELECT path FROM files WHERE conversation_id = ?",
+                                                          (conversation_id,))]
+            self._db.execute("DELETE FROM files WHERE conversation_id = ?", (conversation_id,))
+            self._db.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+            self._db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+            # Remove its events so a full resync (cursor 0) cannot bring it back.
+            self._db.execute("DELETE FROM events WHERE json_extract(data, '$.conversation_id') = ? "
+                             "OR (kind = 'conversation' AND json_extract(data, '$.id') = ?)",
+                             (conversation_id, conversation_id))
+            self._db.execute("INSERT OR IGNORE INTO deleted (conversation_id, at) VALUES (?, ?)",
+                             (conversation_id, time.time()))
+            self._event("conversation_deleted", {"id": conversation_id})
+        for path in paths:
+            Path(path).unlink(missing_ok=True)
+        return True
+
+    def set_hermes_delete_pending(self, conversation_id: str, pending: bool) -> None:
+        """Remember (or forget) that Hermes's sessions of a deleted conversation still have to be deleted."""
+        with self._lock:
+            if pending:
+                self._db.execute("INSERT OR IGNORE INTO hermes_delete_pending (conversation_id, since) VALUES (?, ?)",
+                                 (conversation_id, time.time()))
+            else:
+                self._db.execute("DELETE FROM hermes_delete_pending WHERE conversation_id = ?", (conversation_id,))
+
+    def hermes_delete_pending(self) -> list[str]:
+        """Deleted conversations whose Hermes sessions are still waiting to be deleted."""
+        return [r["conversation_id"] for r in self._db.execute("SELECT conversation_id FROM hermes_delete_pending")]
+
+    def rename_conversation(self, conversation_id: str, title: str) -> Optional[dict[str, Any]]:
+        """Give a conversation a new title (encrypted, logged for sync); None if it does not exist."""
+        clean = " ".join(title.split())[:TITLE_LEN]
+        with self._lock:
+            if self._db.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone() is None:
+                return None
+            self._db.execute("UPDATE conversations SET title = ? WHERE id = ?",
+                             (self._seal_title(conversation_id, clean), conversation_id))
+            data = self._conversation_out(
+                self._db.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone())
+            self._event("conversation", data)
+        return data
+
+    def is_deleted(self, conversation_id: str) -> bool:
+        """True if the user deleted this conversation (replies still in flight are dropped)."""
+        return self._db.execute("SELECT 1 FROM deleted WHERE conversation_id = ?",
+                                (conversation_id,)).fetchone() is not None
+
+    def events_after(self, cursor: int, limit: int = 500) -> list[dict[str, Any]]:
+        """Sync events with seq > cursor, oldest first."""
+        rows = self._db.execute("SELECT seq, kind, data FROM events WHERE seq > ? ORDER BY seq LIMIT ?",
+                                (cursor, limit))
+        return [{"seq": r["seq"], "kind": r["kind"], "data": json.loads(r["data"])} for r in rows]
+
+    def last_seq(self) -> int:
+        """Highest event sequence number (0 when empty)."""
+        row = self._db.execute("SELECT COALESCE(MAX(seq), 0) AS s FROM events").fetchone()
+        return int(row["s"])
+
+    # -- files ---------------------------------------------------------------------
+
+    def add_file(self, conversation_id: str, data: bytes) -> dict[str, Any]:
+        """Encrypt and keep a file from Hermes with a new file key; returns {id, key (base64url), size}.
+
+        The key travels only inside the (encrypted) message body that announces the file.
+        """
+        file_id, key = uuid.uuid4().hex, crypto.new_key()
+        self.put_blob(conversation_id, file_id, crypto.seal_file(key, file_id, data))
+        return {"id": file_id, "key": crypto.b64e(key), "size": len(data)}
+
+    def put_blob(self, conversation_id: str, file_id: str, blob: bytes) -> dict[str, Any]:
+        """Keep an encrypted file as is (an app's upload, or one sealed by add_file); returns its row."""
+        path = self.files_dir / file_id
+        path.write_bytes(blob)
+        path.chmod(0o600)
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO files (id, conversation_id, size, path) VALUES (?, ?, ?, ?)",
+                             (file_id, conversation_id, len(blob), str(path)))
+        return {"id": file_id, "size": len(blob)}
+
+    def file(self, file_id: str) -> Optional[dict[str, Any]]:
+        """A stored file's row, or None."""
+        row = self._db.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+        return dict(row) if row else None
+
+    def read_file(self, file_id: str, key: bytes) -> bytes:
+        """A stored file decrypted with its key (CryptoError if it does not match)."""
+        row = self.file(file_id)
+        if row is None:
+            raise FileNotFoundError(file_id)
+        return crypto.unseal_file(key, file_id, Path(row["path"]).read_bytes())
+
+
+def _message_out(row: sqlite3.Row) -> dict[str, Any]:
+    """Wire form of a message row (its body stays an envelope)."""
+    return {"id": row["id"], "conversation_id": row["conversation_id"], "sender": row["sender"],
+            "type": row["type"], "enc": json.loads(row["body"]), "status": row["status"],
+            "created": row["created"]}

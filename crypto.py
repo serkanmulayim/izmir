@@ -1,0 +1,380 @@
+"""Izmir's end-to-end encryption: AES-256-GCM envelopes, chunked files, the pairing handshake and the server keys.
+
+Every symmetric step is AES-256-GCM with a 12-byte random IV and a 16-byte tag; a sealed blob is
+``IV | ciphertext | tag``. AAD strings bind each blob to its place (see docs/chapters/encryption-and-pairing-protocol.md#3-encryption) and
+are rebuilt by both sides, never sent. Pairing: P-256 ECDH (the app's ephemeral key with the server's static key
+from the QR, then with a server ephemeral key) and HKDF-SHA256.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import ssl
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.x509.oid import NameOID
+
+V = "izmir/v1"  # prefix of every AAD string and the HKDF salt
+KEY_BYTES = 32  # AES-256
+IV_BYTES = 12  # GCM's recommended IV size
+TAG_BYTES = 16  # full GCM tag
+CHUNK_BYTES = 64 * 1024  # plaintext bytes per file chunk
+SEALED_CHUNK_BYTES = IV_BYTES + CHUNK_BYTES + TAG_BYTES  # bytes per full encrypted chunk
+PAIR_PREFIX = "izmir1."  # pairing text (and QR content) prefix
+
+
+class CryptoError(Exception):
+    """A blob failed to decrypt (wrong key, changed bytes or wrong context)."""
+
+
+# -- primitives -----------------------------------------------------------------------
+
+def b64e(data: bytes) -> str:
+    """Base64url without padding."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def b64d(text: str) -> bytes:
+    """Decode base64url with or without padding."""
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def new_key() -> bytes:
+    """A random 256-bit key."""
+    return secrets.token_bytes(KEY_BYTES)
+
+
+def seal(key: bytes, plaintext: bytes, aad: str, iv: Optional[bytes] = None) -> bytes:
+    """AES-256-GCM: IV | ciphertext | tag (``iv`` only for test vectors)."""
+    iv = iv or os.urandom(IV_BYTES)
+    return iv + AESGCM(key).encrypt(iv, plaintext, aad.encode())
+
+
+def unseal(key: bytes, blob: bytes, aad: str) -> bytes:
+    """Open a sealed blob; CryptoError if it was changed or the key or AAD differ."""
+    if len(blob) < IV_BYTES + TAG_BYTES:
+        raise CryptoError("too short")
+    try:
+        return AESGCM(key).decrypt(blob[:IV_BYTES], blob[IV_BYTES:], aad.encode())
+    except Exception as exc:
+        raise CryptoError("cannot decrypt") from exc
+
+
+def hkdf(ikm: bytes, info: str) -> bytes:
+    """HKDF-SHA256 (salt "izmir/v1") → 32 bytes."""
+    return HKDF(algorithm=hashes.SHA256(), length=KEY_BYTES, salt=V.encode(), info=info.encode()).derive(ikm)
+
+
+# -- envelopes: a per-item DEK wrapped with a KEK ------------------------------------------
+
+def msg_aad(conversation_id: str, message_id: str, sender: str, mtype: str, kek_id: str) -> tuple[str, str]:
+    """(body AAD, DEK AAD) of a message."""
+    return (f"{V}|msg|{conversation_id}|{message_id}|{sender}|{mtype}|{kek_id}",
+            f"{V}|dek|{message_id}|{kek_id}")
+
+
+def title_aad(conversation_id: str, kek_id: str) -> tuple[str, str]:
+    """(title AAD, DEK AAD) of a conversation title."""
+    return f"{V}|title|{conversation_id}|{kek_id}", f"{V}|dek|title:{conversation_id}|{kek_id}"
+
+
+def seal_envelope(kek_id: str, kek: bytes, plaintext: bytes, aads: Callable[[str], tuple[str, str]]) -> dict:
+    """Encrypt with a fresh DEK and wrap the DEK with the KEK: {v, kek, dek, ct}."""
+    body_aad, dek_aad = aads(kek_id)
+    dek = new_key()
+    return {"v": 1, "kek": kek_id, "dek": b64e(seal(kek, dek, dek_aad)), "ct": b64e(seal(dek, plaintext, body_aad))}
+
+
+def open_envelope(env: Any, kek_for: Callable[[str], Optional[bytes]], aads: Callable[[str], tuple[str, str]]) -> bytes:
+    """Decrypt an envelope; CryptoError if malformed, of an unknown KEK, or changed."""
+    if not isinstance(env, dict) or env.get("v") != 1:
+        raise CryptoError("not an envelope")
+    kek_id = str(env.get("kek") or "")
+    kek = kek_for(kek_id)
+    if kek is None:
+        raise CryptoError("unknown key")
+    body_aad, dek_aad = aads(kek_id)
+    try:
+        dek = unseal(kek, b64d(str(env["dek"])), dek_aad)
+        return unseal(dek, b64d(str(env["ct"])), body_aad)
+    except (KeyError, ValueError) as exc:
+        raise CryptoError("malformed envelope") from exc
+
+
+def seal_json(kek_id: str, kek: bytes, value: Any, aads: Callable[[str], tuple[str, str]]) -> dict:
+    """Envelope of a JSON value."""
+    return seal_envelope(kek_id, kek, json.dumps(value, separators=(",", ":")).encode(), aads)
+
+
+def open_json(env: Any, kek_for: Callable[[str], Optional[bytes]], aads: Callable[[str], tuple[str, str]]) -> Any:
+    """JSON value of an envelope."""
+    try:
+        return json.loads(open_envelope(env, kek_for, aads))
+    except ValueError as exc:
+        raise CryptoError("not JSON") from exc
+
+
+# -- files: 64 KB chunks, each sealed with the file key ---------------------------------------
+
+def chunk_aad(file_id: str, index: int, last: bool) -> str:
+    """AAD of one file chunk (its position and whether it is the last one)."""
+    return f"{V}|file|{file_id}|{index}|{1 if last else 0}"
+
+
+def seal_file(key: bytes, file_id: str, data: bytes) -> bytes:
+    """Encrypt a file as consecutive sealed chunks (an empty file is one empty chunk)."""
+    count = max(1, -(-len(data) // CHUNK_BYTES))
+    return b"".join(seal(key, data[i * CHUNK_BYTES:(i + 1) * CHUNK_BYTES], chunk_aad(file_id, i, i == count - 1))
+                    for i in range(count))
+
+
+def unseal_file(key: bytes, file_id: str, blob: bytes) -> bytes:
+    """Decrypt a chunked file; CryptoError if any chunk is changed, missing, reordered or the end is cut."""
+    count = max(1, -(-len(blob) // SEALED_CHUNK_BYTES))
+    parts = [unseal(key, blob[i * SEALED_CHUNK_BYTES:(i + 1) * SEALED_CHUNK_BYTES],
+                    chunk_aad(file_id, i, i == count - 1)) for i in range(count)]
+    return b"".join(parts)
+
+
+# -- pairing handshake ---------------------------------------------------------------------------
+
+def public_bytes(key: ec.EllipticCurvePrivateKey) -> bytes:
+    """Uncompressed P-256 public point (65 bytes)."""
+    return key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+
+
+def load_public(data: bytes) -> ec.EllipticCurvePublicKey:
+    """P-256 public key from its uncompressed point."""
+    try:
+        return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), data)
+    except ValueError as exc:
+        raise CryptoError("bad public key") from exc
+
+
+def ecdh(private: ec.EllipticCurvePrivateKey, public: ec.EllipticCurvePublicKey) -> bytes:
+    """P-256 ECDH shared secret (x coordinate, 32 bytes)."""
+    return private.exchange(ec.ECDH(), public)
+
+
+def pair_req_aad(app_epk: str) -> str:
+    """AAD of the app's pairing request."""
+    return f"{V}|pair|req|{app_epk}"
+
+
+def pair_resp_aad(app_epk: str, server_epk: str) -> str:
+    """AAD of the server's pairing response."""
+    return f"{V}|pair|resp|{app_epk}|{server_epk}"
+
+
+def pair_req_key(es: bytes) -> bytes:
+    """Key of the app's pairing request (only the server's static key can derive it)."""
+    return hkdf(es, "pair-req")
+
+
+def pair_resp_key(es: bytes, ee: bytes) -> bytes:
+    """Key of Izmir's pairing answer, from both shared secrets."""
+    return hkdf(es + ee, "pair-resp")
+
+
+def device_kek_aad(kek_id: str, device_id: str) -> str:
+    """AAD of a KEK sent to one device, wrapped to its key-agreement key."""
+    return f"{V}|kek|{kek_id}|{device_id}"
+
+
+def kek_wrap_key(shared: bytes) -> bytes:
+    """AES key that wraps KEKs for a device, from ECDH(one-time key, device's key-agreement key)."""
+    return hkdf(shared, "kek")
+
+
+def wrap_keks_for(agree_public: bytes, device_id: str, keks: list[tuple[str, bytes]]) -> dict[str, Any]:
+    """KEKs locked to a device's key-agreement key (ECIES): {epk, keys: [{id, key}]}, a new one-time key per call."""
+    eph = ec.generate_private_key(ec.SECP256R1())
+    wrap = kek_wrap_key(ecdh(eph, load_public(agree_public)))
+    return {"epk": b64e(public_bytes(eph)),
+            "keys": [{"id": i, "key": b64e(seal(wrap, k, device_kek_aad(i, device_id)))} for i, k in keks]}
+
+
+# -- signatures: the device signs every call with its hardware key, Izmir signs every answer with its pairing key --
+
+REQUEST_WINDOW_S = 300  # a signed request is accepted this many seconds around Izmir's clock
+NONCE_BYTES = 16  # random bytes of a request nonce
+_ECDSA = ec.ECDSA(hashes.SHA256(), deterministic_signing=True)  # P-256 with SHA-256 (RFC 6979 nonces)
+
+
+def body_hash(body: bytes) -> str:
+    """base64url SHA-256 of a request or response body (empty body included)."""
+    return b64e(hashlib.sha256(body).digest())
+
+
+def request_string(method: str, path: str, timestamp: str, nonce: str, body: bytes) -> str:
+    """What a request signature covers; ``path`` is the path and query exactly as sent."""
+    return f"{V}|req|{method.upper()}|{path}|{timestamp}|{nonce}|{body_hash(body)}"
+
+
+def response_string(nonce: str, status: int, body: bytes) -> str:
+    """What an answer signature covers: the request's nonce, the HTTP status and the body."""
+    return f"{V}|resp|{nonce}|{status}|{body_hash(body)}"
+
+
+def ecdsa_sign(private: ec.EllipticCurvePrivateKey, text: str) -> str:
+    """base64url DER ECDSA-P256-SHA256 signature of ``text``."""
+    return b64e(private.sign(text.encode(), _ECDSA))
+
+
+def ecdsa_ok(public: bytes, text: str, signature: str) -> bool:
+    """True when ``signature`` (from :func:`ecdsa_sign` or an app) signs ``text`` for the uncompressed key ``public``."""
+    try:
+        load_public(public).verify(b64d(signature), text.encode(), ec.ECDSA(hashes.SHA256()))
+        return True
+    except Exception:
+        return False
+
+
+def pairing_text(app_address: str, code: str, server_public: bytes, tls_fingerprint: bytes) -> str:
+    """The text a QR carries, kept short so the QR stays small: ``izmir1.`` + base64url of the bytes
+    [address length][address, UTF-8][code, 9 ASCII bytes "XXXX-XXXX"][server public key, compressed, 33 bytes]
+    [SHA-256 of the TLS certificate, 32 bytes]. The app trusts only that certificate."""
+    address = app_address.encode()
+    if len(address) > 255 or len(code) != 9:
+        raise ValueError("address too long or bad code")
+    key = load_public(server_public).public_bytes(serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint)
+    return PAIR_PREFIX + b64e(bytes([len(address)]) + address + code.encode() + key + tls_fingerprint)
+
+
+def parse_pairing(text: str) -> dict[str, Any]:
+    """The parts of a pairing text: {a: address, c: code, k: server key (uncompressed), t: certificate SHA-256}."""
+    if not text.startswith(PAIR_PREFIX):
+        raise CryptoError("not a pairing text")
+    raw = b64d(text[len(PAIR_PREFIX):])
+    n = raw[0]
+    if len(raw) != 1 + n + 9 + 33 + 32:
+        raise CryptoError("damaged pairing text")
+    key = load_public(raw[1 + n + 9:1 + n + 42]).public_bytes(serialization.Encoding.X962,
+                                                               serialization.PublicFormat.UncompressedPoint)
+    return {"a": raw[1:1 + n].decode(), "c": raw[1 + n:1 + n + 9].decode(), "k": key, "t": raw[-32:]}
+
+
+# -- the server's keys ----------------------------------------------------------------------------
+
+_KEYS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS keks (
+    id TEXT PRIMARY KEY, wrapped BLOB NOT NULL, created REAL NOT NULL);
+"""
+
+
+class Keyring:
+    """The deployment's server keys: master key (file), static pairing key (file) and the KEKs (in the DB).
+
+    The master key wraps every KEK and every device key. The newest KEK encrypts new items; older ones stay
+    to read history.
+    """
+
+    def __init__(self, folder: Path, db: sqlite3.Connection, lock: threading.Lock) -> None:
+        self._folder = folder  # deployment folder (0700)
+        self._db = db  # deployment database (shared with the device store)
+        self._lock = lock  # the device store's write lock
+        self._db.executescript(_KEYS_SCHEMA)
+        self._master = self._secret_file("master.key", lambda: new_key())  # wraps KEKs and device keys
+        pem = self._secret_file("server_key.pem", lambda: ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        self.static = serialization.load_pem_private_key(pem, None)  # pairing key; its public half is in the QR
+        self._cache: dict[str, bytes] = {}  # kek id → key, unwrapped
+        if self.current() is None:
+            self.rotate()
+
+    def _secret_file(self, name: str, make: Callable[[], bytes]) -> bytes:
+        """Read a secret file, creating it (0600) on first use."""
+        path = self._folder / name
+        if not path.exists():
+            data = make()
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:  # another profile's plugin copy created it first
+                time.sleep(0.2)
+                return path.read_bytes()
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        return path.read_bytes()
+
+    def _tls_file(self) -> Path:
+        """``tls.pem`` (private key + self-signed certificate, 0600), created on first use."""
+        path = self._folder / "tls.pem"
+        if not path.exists():
+            key = ec.generate_private_key(ec.SECP256R1())
+            name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "izmir")])
+            now = datetime.now(timezone.utc)
+            cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                    .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1))
+                    .not_valid_after(now + timedelta(days=3650))
+                    .add_extension(x509.SubjectAlternativeName([x509.DNSName("izmir")]), critical=False)
+                    .sign(key, hashes.SHA256()))
+            pem = (key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption()) + cert.public_bytes(serialization.Encoding.PEM))
+            self._secret_file("tls.pem", lambda: pem)
+        return path
+
+    def tls_context(self) -> ssl.SSLContext:
+        """Server TLS context with Izmir's own certificate (apps pin it; no certificate authority)."""
+        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(self._tls_file())
+        return context
+
+    @property
+    def tls_fingerprint(self) -> bytes:
+        """SHA-256 of the TLS certificate (DER), put in the pairing QR."""
+        cert = x509.load_pem_x509_certificate(self._tls_file().read_bytes())
+        return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).digest()
+
+    @property
+    def public(self) -> bytes:
+        """The static pairing key's public point."""
+        return public_bytes(self.static)
+
+    def wrap(self, value: bytes, aad: str) -> bytes:
+        """Seal a secret with the master key."""
+        return seal(self._master, value, aad)
+
+    def unwrap(self, blob: bytes, aad: str) -> bytes:
+        """Open a secret sealed with the master key."""
+        return unseal(self._master, blob, aad)
+
+    def rotate(self) -> str:
+        """Start a new KEK for new items; returns its id. Old KEKs stay for history."""
+        kek_id, kek = secrets.token_hex(8), new_key()
+        with self._lock:
+            self._db.execute("INSERT INTO keks (id, wrapped, created) VALUES (?, ?, ?)",
+                             (kek_id, self.wrap(kek, f"{V}|kek|{kek_id}"), time.time()))
+        self._cache[kek_id] = kek
+        return kek_id
+
+    def get(self, kek_id: str) -> Optional[bytes]:
+        """A KEK by id, or None."""
+        if kek_id in self._cache:
+            return self._cache[kek_id]
+        row = self._db.execute("SELECT wrapped FROM keks WHERE id = ?", (kek_id,)).fetchone()
+        if row is None:
+            return None
+        self._cache[kek_id] = self.unwrap(bytes(row[0]), f"{V}|kek|{kek_id}")
+        return self._cache[kek_id]
+
+    def current(self) -> Optional[tuple[str, bytes]]:
+        """(id, key) of the newest KEK (re-read each time, so a rotation by the CLI applies at once)."""
+        row = self._db.execute("SELECT id FROM keks ORDER BY created DESC, rowid DESC LIMIT 1").fetchone()
+        return (row[0], self.get(row[0])) if row else None
+
+    def ids(self) -> list[str]:
+        """All KEK ids, oldest first."""
+        return [r[0] for r in self._db.execute("SELECT id FROM keks ORDER BY created, rowid")]

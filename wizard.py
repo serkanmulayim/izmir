@@ -1,0 +1,47 @@
+"""Izmir's step in `hermes gateway setup` (public setup helpers only)."""
+
+
+def interactive_setup() -> None:
+    """Enable Izmir for this profile; set the shared address and port only the first time (or on request)."""
+    from hermes_cli.gateway_setup_wizard import confirm_reconfigure, print_setup_header, save_env_values
+    from hermes_cli.setup import prompt, prompt_yes_no
+
+    from .cli import DEFAULT_HOST, DEFAULT_PORT, print_pair_code, profile_values, settle_shared, with_port
+    from .store import devices_store, load_shared_config
+
+    print_setup_header("Izmir")
+    if not confirm_reconfigure("Izmir", "IZMIR_ENABLED"):
+        return
+    print("  Izmir serves chat apps directly from this gateway. All profiles that enable it share one listener.")
+    print("  Listening address: 127.0.0.1 = this machine only, reached through an SSH tunnel or Tailscale;")
+    print("  0.0.0.0 = every network of this machine, so the phone connects directly (LAN, or a forwarded port).")
+    shared = load_shared_config()
+    host = port = None
+    if shared is None:
+        answer = prompt("  Port (shared by all profiles)", str(DEFAULT_PORT)).strip() or str(DEFAULT_PORT)
+        if not answer.isdigit():
+            print("  Port must be a number; Izmir setup skipped.")
+            return
+        port = int(answer)
+        host = prompt("  Listening address", DEFAULT_HOST).strip() or DEFAULT_HOST
+    else:
+        print(f"  Shared listener: {shared['host']}:{shared['port']} (used by every Izmir profile).")
+        if prompt_yes_no("  Change it for all profiles?", False):
+            answer = prompt("  Port", str(shared["port"])).strip() or str(shared["port"])
+            port = int(answer) if answer.isdigit() else shared["port"]
+            host = prompt("  Listening address", shared["host"]).strip() or shared["host"]
+    current_app = (shared or {}).get("app_address", "")
+    print("  Address for apps: the host:port your phone uses to reach Izmir (LAN IP, Tailscale name, or the")
+    print("  machine running your tunnel). It goes into the pairing QR; leave empty to type it in the app.")
+    app_address = with_port(prompt("  Address for apps (host:port)", current_app),
+                            port or (shared or {}).get("port", DEFAULT_PORT))
+    settle_shared(host, port, confirm=lambda _q: True, app_address=app_address)  # change confirmed above
+    name = prompt("  Name of this profile in the app (empty = profile name)", "").strip()
+    save_env_values(**profile_values(name))
+    print("  Saved. This profile appears in the app after the gateway restarts.")
+    if prompt_yes_no("  Show a pairing QR for your phone now?", True):
+        store = devices_store()
+        try:
+            print_pair_code(store)
+        finally:
+            store.close()

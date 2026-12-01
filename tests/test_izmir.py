@@ -1,0 +1,832 @@
+"""Izmir end to end inside Hermes: the real plugin loader, adapter, HTTP server, store, CLI and metrics hooks.
+
+Plays the app with the reference client (tests/app_client.py: pairing handshake and encryption) against the
+adapter's own server (port 0). The gateway's message handling is replaced by a recorder, so no model is called.
+"""
+
+import asyncio
+import io
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1]  # the plugin package (repo root)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from app_client import App  # noqa: E402  (the tests folder is not a package)
+
+
+def _load_plugin(home: Path):
+    """Install the plugin as a user platform plugin, enable it, and let Hermes load it."""
+    (home / "plugins" / "platforms").mkdir(parents=True)
+    (home / "plugins" / "platforms" / "izmir").symlink_to(PLUGIN_DIR)
+    (home / "config.yaml").write_text("plugins:\n  enabled:\n    - izmir\n")
+    from hermes_cli.plugins import discover_plugins, get_plugin_manager
+    discover_plugins(force=True)
+    from gateway.platform_registry import platform_registry
+    assert platform_registry.is_registered("izmir"), "plugin did not register its platform"
+    return platform_registry, get_plugin_manager()
+
+
+def _png() -> bytes:
+    """A real 64×48 PNG."""
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), (120, 60, 200)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _cli(manager, **args):
+    """Run `hermes izmir <cmd>` through the registered handler."""
+    manager._cli_commands["izmir"]["handler_fn"](type("Args", (), args)())
+
+
+async def _wait_for(predicate, timeout: float = 5.0) -> None:
+    """Poll until predicate() is true."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "condition not reached in time"
+        await asyncio.sleep(0.05)
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    """Hermes home with Izmir loaded and enabled (port 0 = any free port)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    registry, manager = _load_plugin(tmp_path / "home")
+    saved: dict = {}
+    import hermes_cli.gateway_setup_wizard as wizard
+    monkeypatch.setattr(wizard, "save_env_values", lambda **v: saved.update(v))
+    _cli(manager, izmir_cmd="setup", port=None, host=None, name="Test Hermes", yes=False, app_address=None)
+    assert saved == {"IZMIR_ENABLED": "true", "IZMIR_ALLOWED_USERS": "owner", "IZMIR_NAME": "Test Hermes"}
+    for key, value in saved.items():  # what the profile's .env would hold after setup
+        monkeypatch.setenv(key, value)
+    # Adapters in these tests pass port 0 (any free port): 8790 may be in use on a dev machine.
+    return registry, manager, tmp_path
+
+
+def _adapter(registry, monkeypatch, received: list):
+    """A real adapter on a free port whose gateway hand-off is recorded."""
+    from gateway.config import PlatformConfig
+    adapter = registry.get("izmir").adapter_factory(PlatformConfig(enabled=True, extra={"port": "0"}))
+
+    async def capture(event):
+        """Stand-in for the gateway's message handling."""
+        received.append(event)
+
+    monkeypatch.setattr(adapter, "handle_message", capture)
+    return adapter
+
+
+def _pair_code(manager, capsys) -> str:
+    """Pairing text (QR content) printed by `hermes izmir pair`."""
+    _cli(manager, izmir_cmd="pair")
+    line = next(l for l in capsys.readouterr().out.splitlines() if l.strip().startswith("izmir1."))
+    return line.strip()
+
+
+def _crypto(adapter):
+    """The plugin's crypto module (the copy this adapter was loaded from)."""
+    return sys.modules[type(adapter).__module__.rsplit(".", 1)[0] + ".crypto"]
+
+
+async def _paired(http, adapter, text: str, name: str = "device") -> App:
+    """An app paired with the pairing text."""
+    app = App(http, _crypto(adapter))
+    r = await app.pair(text, name)
+    assert r.status_code == 200, r.text
+    return app
+
+
+def test_pair_send_sync_reply_metrics_files(env, monkeypatch, capsys):
+    """The whole app flow against the real adapter and server, encrypted end to end."""
+    registry, manager, tmp_path = env
+    received: list = []
+    adapter = _adapter(registry, monkeypatch, received)
+    text = _pair_code(manager, capsys)
+    from hermes_cli.lifecycle import invoke_hook
+
+    async def flow():
+        assert await adapter.connect()
+        base = f"https://127.0.0.1:{adapter.port}"
+        try:
+            async with httpx.AsyncClient(base_url=base, timeout=10, verify=False) as http:
+                # HTTPS with the certificate named in the pairing QR (apps pin exactly this one).
+                import hashlib
+                import ssl
+                pem = await asyncio.to_thread(ssl.get_server_certificate, ("127.0.0.1", adapter.port))
+                served = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).digest()
+                assert served == App(None, _crypto(adapter)).parse(text)["t"]
+                health = (await http.get("/v1/health")).json()
+                assert health["server"] == "izmir" and health["protocol"] == {"min": 1, "max": 1, "deprecated": []}
+                assert health["version"] and health["version"][0].isdigit()
+                # Protocol check before anything else: missing, too old, too new.
+                assert (await http.get("/v1/profiles")).json()["error"]["code"] == "bad_protocol"
+                old = await http.get("/v1/profiles", headers={"X-Izmir-Protocol": "0"})
+                assert old.status_code == 426 and old.json()["error"]["code"] == "app_outdated"
+                new = await http.get("/v1/profiles", headers={"X-Izmir-Protocol": "99"})
+                assert new.status_code == 426 and new.json()["error"]["code"] == "server_outdated"
+                assert (await http.get("/v1/p/default/commands", headers={"X-Izmir-Protocol": "1"})).status_code == 401
+
+                # Pairing: wrong code refused, right code (any spelling) pairs once, a used code is dead.
+                stranger = App(http, _crypto(adapter))
+                assert (await stranger.pair(text, code="AAAA-AAAA")).status_code == 403
+                garbage = await http.post("/v1/pair", json={"epk": "x", "box": "y"},
+                                          headers={"X-Izmir-Protocol": "1"})
+                assert garbage.status_code == 400
+                app = App(http, _crypto(adapter))
+                code = app.parse(text)["c"]
+                r = await app.pair(text, "Pixel", code=code.lower().replace("-", " "))
+                assert r.status_code == 200 and set(app.paired) == {"device_id", "current", "epk", "keys"}
+                assert [p["name"] for p in (await http.get("/v1/profiles")).json()["profiles"]] == ["Test Hermes"]
+                assert app.current in app.keks and len(app.keks[app.current]) == 32
+                assert (await App(http, _crypto(adapter)).pair(text)).status_code == 403  # single use
+                info = (await http.get("/v1/p/default/commands")).json()
+                assert set(info) == {"commands"} and {"new", "model"} <= {c["name"] for c in info["commands"]}
+
+                # Validation.
+                assert (await app.send("default", "y", "hi", mid="x")).status_code == 400  # ids too short
+                assert (await http.post("/v1/p/default/messages", content=b"not json")).status_code == 400  # app header set
+                conv = uuid.uuid4().hex
+                assert (await app.send("default", conv, "x" * 100_001)).status_code == 400
+                plain = {"id": uuid.uuid4().hex, "conversation_id": conv, "type": "text", "text": "hi"}
+                assert (await http.post("/v1/p/default/messages", json=plain)).status_code == 400  # not encrypted
+
+                # A long-poll that is waiting wakes up when a message arrives.
+                cursor = (await app.sync("default"))["cursor"]
+                waiting = asyncio.create_task(app.sync("default", cursor, wait=10))
+                await asyncio.sleep(0.2)
+                mid = uuid.uuid4().hex
+                sent = await app.send("default", conv, "/model", mid=mid)
+                assert sent.json()["message"]["status"] == "sent" and "body" not in sent.json()["message"]
+                woke = await waiting
+                assert any(e["kind"] == "message" and e["data"]["id"] == mid for e in woke["events"])
+
+                await _wait_for(lambda: received)
+                event = received[0]
+                assert event.text == "/model" and event.source.chat_id == conv and event.source.user_id == "owner"
+                # Same id again: stored once, delivered once.
+                await app.send("default", conv, "/model", mid=mid)
+                await asyncio.sleep(0.2)
+                assert len(received) == 1
+
+                # Typing, a long reply, metrics and an image from Hermes.
+                await adapter.send_typing(conv)
+                assert conv in (await app.sync("default", cursor))["typing"]
+                long_text = "line of output\n" * 2000
+                assert (await adapter.send(conv, long_text)).success
+                monkeypatch.setenv("HERMES_SESSION_PLATFORM", "izmir")
+                monkeypatch.setenv("HERMES_SESSION_CHAT_ID", conv)
+                t0 = time.time()
+                invoke_hook("post_api_request", platform="izmir", model="m", context_length=200_000,
+                            started_at=t0, first_chunk_at=t0 + 0.4,
+                            usage={"prompt_tokens": 1000, "output_tokens": 50, "reasoning_tokens": 10,
+                                   "input_tokens": 900})
+                invoke_hook("post_api_request", platform="izmir", model="m", context_length=200_000,
+                            started_at=t0, usage={"prompt_tokens": 1300, "output_tokens": 70})
+                await asyncio.to_thread(invoke_hook, "post_llm_call", platform="izmir")
+                png_path = tmp_path / "chart.png"
+                png_path.write_bytes(_png())
+                assert (await adapter.send_image_file(conv, str(png_path), caption="chart")).success
+
+                for _ in range(50):
+                    events = (await app.sync("default"))["events"]
+                    if any(e["kind"] == "message" and e["data"]["type"] == "metrics" for e in events):
+                        break
+                    await asyncio.sleep(0.05)
+                messages = {e["data"]["type"]: e["data"] for e in events if e["kind"] == "message"
+                            and e["data"]["sender"] == "agent"}
+                statuses = [e["data"]["status"] for e in events if e["kind"] == "status"]
+                assert "delivered" in statuses
+                assert messages["text"]["body"]["text"] == long_text  # never truncated
+                metrics = messages["metrics"]["body"]
+                assert metrics["reply_to"] == mid and metrics["context_tokens"] == 1300
+                assert metrics["output_tokens"] == 120 and metrics["api_calls"] == 2 and metrics["ttft_seconds"] == 0.4
+                image = messages["file"]["body"]
+                assert image["thumb"] and image["caption"] == "chart" and image["mime"] == "image/png"
+                key = _crypto(adapter).b64d(image["key"])
+                assert await app.download("default", image["file_id"], key) == _png()
+                raw = (await http.get(f"/v1/p/default/files/{image['file_id']}")).content
+                assert _png() not in raw  # what travels and what is stored is encrypted
+                titles = await app.conversations("default")
+                assert titles[0]["id"] == conv and titles[0]["title"] == "/model"
+                assert (await http.get("/v1/p/default/sync", params={"cursor": "x"})).status_code == 400
+                latest = (await http.get("/v1/p/default/sync", params={"cursor": -1})).json()
+                assert latest["events"] == [] and latest["cursor"] == (await app.sync("default"))["cursor"]
+
+                # Nothing readable is stored on the server's disk.
+                db_bytes = b"".join(p.read_bytes() for p in adapter._data.iterdir() if p.is_file())
+                assert b"line of output" not in db_bytes and b"/model" not in db_bytes
+
+                # A reply relabelled as the user's (sent back to Izmir) does not decrypt.
+                agent_reply = messages["text"]
+                reflected = {"id": uuid.uuid4().hex, "conversation_id": conv, "type": "text",
+                             "enc": agent_reply["enc"]}
+                assert (await http.post("/v1/p/default/messages", json=reflected)).status_code == 400
+
+                # Revoking the device locks it out and starts a new KEK; other devices fetch it.
+                other = await _paired(http.__class__(base_url=base, timeout=10, verify=False), adapter, _pair_code(manager, capsys))
+                old_kek = app.current
+                _cli(manager, izmir_cmd="revoke", device_id=app.device_id[:6])
+                assert (await http.get("/v1/p/default/commands")).status_code == 401
+                await other.refresh_keys()
+                assert other.current != old_kek and old_kek in other.keks  # history stays readable
+                assert (await other.send("default", conv, "after revoke")).status_code == 200
+                await other.http.aclose()
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+    _cli(manager, izmir_cmd="devices")
+    assert "Pixel" in capsys.readouterr().out
+
+
+def test_pairing_is_rate_limited_and_codes_burn(env, monkeypatch, capsys):
+    """Guessing is limited: a code dies after 5 wrong tries, and the endpoint after 10 tries a minute."""
+    registry, manager, _ = env
+    adapter = _adapter(registry, monkeypatch, [])
+    text = _pair_code(manager, capsys)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = App(http, _crypto(adapter))
+                for _ in range(5):
+                    assert (await app.pair(text, code="ZZZZ-ZZZZ")).status_code == 403
+                assert (await app.pair(text)).status_code == 403  # burned
+                for _ in range(4):
+                    await app.pair(text, code="ZZZZ-ZZZZ")
+                assert (await app.pair(text, code="ZZZZ-ZZZZ")).status_code == 429
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def test_undelivered_messages_reach_hermes_after_restart(env, monkeypatch, capsys):
+    """A message stored while Hermes could not take it is delivered on the next connect."""
+    registry, manager, _ = env
+    text = _pair_code(manager, capsys)
+    first: list = []
+    adapter = _adapter(registry, monkeypatch, first)
+
+    async def never(event):
+        """Gateway that never returns (stopped mid-way)."""
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(adapter, "handle_message", never)
+    conv, mid = uuid.uuid4().hex, uuid.uuid4().hex
+
+    async def before_restart():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+                await app.send("default", conv, "hello", mid=mid)
+                await asyncio.sleep(0.2)
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(before_restart())
+    second: list = []
+    again = _adapter(registry, monkeypatch, second)
+
+    async def after_restart():
+        assert await again.connect()
+        try:
+            await _wait_for(lambda: second)
+            assert second[0].message_id == mid and second[0].text == "hello"
+        finally:
+            await again.disconnect()
+
+    asyncio.run(after_restart())
+
+
+def test_approval_and_clarify_cards(env, monkeypatch, capsys):
+    """Approvals and multiple-choice questions arrive as cards; answers resolve Hermes's pending requests once."""
+    registry, manager, _ = env
+    adapter = _adapter(registry, monkeypatch, [])
+    text = _pair_code(manager, capsys)
+    from tools import approval, clarify_gateway
+    from tools.approval_gateway_wait import _ApprovalEntry
+    session, conv = "agent:main:izmir:dm:c1", uuid.uuid4().hex
+    entry = _ApprovalEntry({"command": "rm -rf build", "request_id": "req-1"})
+    approval._gateway_queues[session] = [entry]  # what the agent thread registers while it waits (test setup)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+
+                async def card(kind: str) -> dict:
+                    """Newest card of a kind from a full sync."""
+                    events = (await app.sync("default"))["events"]
+                    cards = [e["data"] for e in events if e["kind"] == "message" and e["data"]["type"] == "card"
+                             and e["data"]["body"]["kind"] == kind]
+                    return cards[-1]
+
+                async def answer(card_id: str, value: str):
+                    """Tap a card button."""
+                    return await http.post(f"/v1/p/default/cards/{card_id}/answer", json={"value": value})
+
+                # Approval: Hermes's own choices, one answer settles the request, a second is refused.
+                await adapter.send_exec_approval(chat_id=conv, command="rm -rf build", session_key=session,
+                                                 request_id="req-1")
+                a = await card("approval")
+                values = [o["value"] for o in a["body"]["options"]]
+                assert "deny" in values and "once" in values and "rm -rf build" in a["body"]["text"]
+                assert (await answer(a["id"], "nope")).status_code == 400
+                r = await answer(a["id"], "once")
+                assert r.status_code == 200, r.text
+                assert app.open_message(r.json()["message"])["body"]["state"] == "answered"
+                assert entry.event.is_set() and entry.result == "once"
+                assert (await answer(a["id"], "deny")).status_code == 409
+                assert (await card("approval"))["body"]["state"] == "answered"  # the update reached sync
+
+                # Clarify with choices: a tap answers with the choice's text.
+                clarify_gateway.register("cl-1", session, "Which colour?", ["red", "blue"], authority=None)
+                await adapter.send_clarify(conv, "Which colour?", ["red", "blue"], "cl-1", session)
+                c = await card("clarify")
+                assert [o["label"] for o in c["body"]["options"]] == ["red", "blue"] and c["body"]["other"]
+                assert (await answer(c["id"], "1")).status_code == 200
+                assert clarify_gateway._entries["cl-1"].response == "blue"
+
+                # "Other": Hermes takes the next typed message as the answer.
+                clarify_gateway.register("cl-2", session, "Name?", ["a", "b"], authority=None)
+                await adapter.send_clarify(conv, "Name?", ["a", "b"], "cl-2", session)
+                c2 = await card("clarify")
+                assert (await answer(c2["id"], "other")).status_code == 200
+                assert clarify_gateway.get_pending("cl-2").awaiting_text
+
+                # A question that ends without a tap closes its card.
+                clarify_gateway.register("cl-3", session, "Size?", ["s", "m"], authority=None)
+                await adapter.send_clarify(conv, "Size?", ["s", "m"], "cl-3", session)
+                await adapter.retire_clarify_card("cl-3", "timed out")
+                c3 = await card("clarify")
+                assert c3["body"]["state"] == "expired"
+                assert (await answer(c3["id"], "0")).status_code == 409
+        finally:
+            await adapter.disconnect()
+            approval._gateway_queues.pop(session, None)
+            clarify_gateway.clear_session(session)
+
+    asyncio.run(flow())
+
+
+def test_profiles_share_one_listener(env, monkeypatch, capsys, tmp_path):
+    """Two profiles on one port: one pairing and one set of keys, separate conversations."""
+    registry, manager, _ = env
+    main_events: list = []
+    main = _adapter(registry, monkeypatch, main_events)  # built while HERMES_HOME is the main home
+    factory = registry.get("izmir").adapter_factory
+    work_home = Path(os.environ["HERMES_HOME"]) / "profiles" / "work"
+    work_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(work_home))
+    monkeypatch.setenv("IZMIR_NAME", "Work")
+    work_events: list = []
+    from gateway.config import PlatformConfig
+    work = factory(PlatformConfig(enabled=True, extra={"port": "0"}))  # built in the work profile's home
+
+    async def capture_work(event):
+        """Stand-in for the gateway's message handling in the work profile."""
+        work_events.append(event)
+
+    monkeypatch.setattr(work, "handle_message", capture_work)
+    monkeypatch.setenv("HERMES_HOME", str(work_home.parent.parent))
+    text = _pair_code(manager, capsys)  # one code for the whole Hermes
+
+    async def flow():
+        assert await main.connect()
+        assert await work.connect()
+        try:
+            assert main.port == work.port  # one listener
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{main.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, main, text)
+                assert [p["name"] for p in (await http.get("/v1/profiles")).json()["profiles"]] == ["Test Hermes", "Work"]
+                conv = uuid.uuid4().hex
+                for profile, body in (("default", "to main"), ("work", "to work")):
+                    assert (await app.send(profile, conv, body)).status_code == 200
+                await _wait_for(lambda: main_events and work_events)
+                assert [e.text for e in main_events] == ["to main"] and [e.text for e in work_events] == ["to work"]
+                # Each profile only sees its own conversation history.
+                work_sync = (await app.sync("work"))["events"]
+                texts = [e["data"]["body"].get("text") for e in work_sync if e["kind"] == "message"]
+                assert texts == ["to work"]
+                assert (await http.get("/v1/p/nobody/sync")).status_code == 404
+                # A profile that stops leaves the listener running for the others.
+                await work.disconnect()
+                assert [p["id"] for p in (await http.get("/v1/profiles")).json()["profiles"]] == ["default"]
+                assert (await http.get("/v1/p/work/commands")).status_code == 404
+                assert (await http.get("/v1/p/default/commands")).status_code == 200
+        finally:
+            await work.disconnect()
+            port = main.port
+            await main.disconnect()
+        # No profile left: nothing listens any more.
+        with pytest.raises(httpx.ConnectError):
+            httpx.get(f"https://127.0.0.1:{port}/v1/health", timeout=2, verify=False)
+
+    asyncio.run(flow())
+
+
+def test_shared_settings_are_kept_unless_a_change_is_confirmed(env, monkeypatch, capsys):
+    """The first setup sets the shared listener; later setups keep it unless a change is confirmed."""
+    _, manager, tmp_path = env
+    from importlib import import_module
+    store = import_module(manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0] + ".store")
+    assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8790, "app_address": ""}  # from the fixture
+    answers: list = []
+    monkeypatch.setattr("builtins.input", lambda q: answers.append(q) or "n")
+    _cli(manager, izmir_cmd="setup", port=8800, host=None, name="", yes=False, app_address=None)
+    assert store.load_shared_config()["port"] == 8790 and "8800" in answers[0]  # asked, declined, kept
+    monkeypatch.setattr("builtins.input", lambda q: "y")
+    _cli(manager, izmir_cmd="setup", port=8800, host=None, name="", yes=False, app_address=None)
+    assert store.load_shared_config()["port"] == 8800  # confirmed
+    # No change asked: no question; the app address is saved without one and goes into the pairing text.
+    _cli(manager, izmir_cmd="setup", port=None, host=None, name="", yes=False, app_address="192.168.1.30:8790")
+    assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8800, "app_address": "192.168.1.30:8790"}
+    _cli(manager, izmir_cmd="status")
+    out = capsys.readouterr().out
+    assert "127.0.0.1:8800" in out and "192.168.1.30:8790" in out
+    text = _pair_code(manager, capsys)
+    crypto = import_module(manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0] + ".crypto")
+    assert App(None, crypto).parse(text)["a"] == "192.168.1.30:8790"
+
+
+def test_deleting_a_conversation(env, monkeypatch, capsys):
+    """A deleted chat disappears from lists and full resyncs, its files go, late replies and new sends are refused."""
+    registry, manager, tmp_path = env
+    received: list = []
+    adapter = _adapter(registry, monkeypatch, received)
+    text = _pair_code(manager, capsys)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+                keep, drop = uuid.uuid4().hex, uuid.uuid4().hex
+                for conv in (keep, drop):
+                    await app.send("default", conv, f"hi {conv[:4]}")
+                png = tmp_path / "x.png"
+                png.write_bytes(_png())
+                await adapter.send_image_file(drop, str(png))
+                files = list((adapter._data / "blobs").iterdir())
+                assert len(files) == 1
+                # Hermes's own sessions for the chat (one for it, one for the kept chat), as the gateway would store them.
+                from persistence_assembly import open_persistence, profile_scope
+                from persistence.conversation.sessions import NewSession
+                store = open_persistence(profile_scope())
+                try:
+                    for sid, chat in (("sess-drop", drop), ("sess-drop-old", drop), ("sess-keep", keep)):
+                        store.sessions.create(NewSession(session_id=sid, source="izmir", chat_id=chat, chat_type="dm",
+                                                         origin={"platform": "izmir", "chat_id": chat, "chat_type": "dm"}))
+                finally:
+                    store.close()
+                r = await http.delete(f"/v1/p/default/conversations/{drop}")
+                assert r.status_code == 200 and r.json()["hermes_session"] == "deleted"
+                store = open_persistence(profile_scope())
+                try:
+                    assert store.sessions.get("sess-drop") is None  # Hermes's history of the deleted chat is gone,
+                    assert store.sessions.get("sess-drop-old") is None  # including an older session of the same chat
+                    assert store.sessions.get("sess-keep") is not None  # other chats untouched
+                finally:
+                    store.close()
+                assert not files[0].exists()
+                assert [c["id"] for c in await app.conversations("default")] == [keep]
+                events = (await http.get("/v1/p/default/sync", params={"cursor": 0})).json()["events"]
+                assert not any(drop in str(e["data"]) and e["kind"] != "conversation_deleted" for e in events)
+                assert any(e["kind"] == "conversation_deleted" and e["data"]["id"] == drop for e in events)
+                assert (await adapter.send(drop, "late reply")).success  # accepted, but dropped
+                assert [c["id"] for c in await app.conversations("default")] == [keep]
+                assert (await app.send("default", drop, "again")).status_code == 410
+                assert (await http.delete(f"/v1/p/default/conversations/{drop}")).status_code == 404
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def test_profile_from_another_plugin_copy(env, monkeypatch, capsys, tmp_path):
+    """Each profile loads its own copy of the plugin; the shared listener must serve a profile from another copy."""
+    import importlib.util
+    import shutil
+    import sys
+    registry, manager, _ = env
+    main = _adapter(registry, monkeypatch, [])
+    text = _pair_code(manager, capsys)
+    copy_dir = tmp_path / "izmir_copy2"  # what Hermes does per profile: same files, another module name
+    shutil.copytree(PLUGIN_DIR, copy_dir, ignore=shutil.ignore_patterns("tests", "tools", "docs", "__pycache__", ".git"))
+    spec = importlib.util.spec_from_file_location("izmir_copy2", copy_dir / "__init__.py",
+                                                  submodule_search_locations=[str(copy_dir)])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["izmir_copy2"] = module
+    spec.loader.exec_module(module)
+    other = importlib.import_module("izmir_copy2.server")
+    other_keys = importlib.import_module("izmir_copy2.store").devices_store()  # same deployment keys, other copy
+    other_store = importlib.import_module("izmir_copy2.store").Store(tmp_path / "other.db", keyring=other_keys.keyring)
+
+    async def no_op(*_args):
+        """Stand-in callback."""
+        return True
+
+    api = other.ProfileApi("work", other_store, "Work", no_op, lambda: [], no_op, no_op)
+
+    async def flow():
+        assert await main.connect()
+        try:
+            main._hub.add(api)  # a profile served by a different copy of the code
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{main.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, main, text)
+                r = await http.get("/v1/p/work/commands")
+                assert r.status_code == 200, r.text
+                assert (await app.send("work", uuid.uuid4().hex, "hello other copy")).status_code == 200
+        finally:
+            main._hub.remove(api)
+            await main.disconnect()
+            other_store.close()
+            other_keys.close()
+            sys.modules.pop("izmir_copy2", None)
+
+    asyncio.run(flow())
+
+
+def test_files_from_the_app(env, monkeypatch, capsys):
+    """An app uploads an encrypted file, sends it with a caption, Hermes gets it decrypted; it downloads again."""
+    registry, manager, tmp_path = env
+    received: list = []
+    adapter = _adapter(registry, monkeypatch, received)
+    text = _pair_code(manager, capsys)
+    server_module = sys.modules[type(adapter).__module__.rsplit(".", 1)[0] + ".server"]
+    monkeypatch.setattr(server_module, "MAX_BLOB_BYTES", 200_000)  # small limit for the "too big" check
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+                conv = uuid.uuid4().hex
+                png = _png()
+                up, file_id, key = await app.upload("default", conv, png)
+                assert up.status_code == 200, up.text
+                sent = await app.send_file("default", conv, file_id, key, "../chart ü.png", "image/png", len(png),
+                                           caption="look")
+                assert sent.status_code == 200 and sent.json()["message"]["type"] == "file"
+                stored = app.open_message(sent.json()["message"])["body"]
+                assert stored["name"] == "chart ü.png"  # folder tricks removed
+                await _wait_for(lambda: received)
+                event = received[0]
+                assert event.text == "look" and event.media_types == ["image/png"]
+                assert Path(event.media_urls[0]).read_bytes() == png and event.message_type.name == "PHOTO"
+                assert await app.download("default", file_id, key) == png  # download again
+
+                # A large file arrives whole (it comes in many network chunks and many 64 KB crypto chunks).
+                big_bytes = os.urandom(3 * 1024 * 1024 + 123)
+                monkeypatch.setattr(server_module, "MAX_BLOB_BYTES", 5 * 1024 * 1024)
+                up_big, big_id, big_key = await app.upload("default", conv, big_bytes)
+                assert up_big.status_code == 200, up_big.text
+                assert await app.download("default", big_id, big_key) == big_bytes
+                monkeypatch.setattr(server_module, "MAX_BLOB_BYTES", 200_000)
+
+                # A voice note arrives as VOICE.
+                ogg = b"OggS" + b"\0" * 100
+                _, ogg_id, ogg_key = await app.upload("default", conv, ogg)
+                await app.send_file("default", conv, ogg_id, ogg_key, "note.ogg", "audio/ogg", len(ogg), voice=True)
+                await _wait_for(lambda: len(received) > 1)
+                assert received[1].message_type.name == "VOICE"
+
+                # A file whose key is wrong does not reach Hermes.
+                _, bad_id, _ = await app.upload("default", conv, b"secret")
+                await app.send_file("default", conv, bad_id, os.urandom(32), "x.txt", "text/plain", 6)
+                await asyncio.sleep(0.3)
+                assert len(received) == 2
+
+                # Refusals: too big, unknown file, file of another conversation, reused file id.
+                big = await http.post("/v1/p/default/files", params={"conversation_id": conv, "id": uuid.uuid4().hex},
+                                      content=b"x" * 200_001)
+                assert big.status_code == 413
+                assert (await app.send_file("default", conv, "nope-nope", key, "x", "x", 1)).status_code == 400
+                assert (await app.send_file("default", uuid.uuid4().hex, file_id, key, "x", "x", 1)).status_code == 400
+                again = await http.post("/v1/p/default/files", params={"conversation_id": conv, "id": file_id},
+                                        content=b"y" * 100)
+                assert again.status_code == 409
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def test_renaming_a_conversation(env, monkeypatch, capsys):
+    """A conversation can be renamed with an encrypted title; the new title reaches lists and sync."""
+    registry, manager, _ = env
+    adapter = _adapter(registry, monkeypatch, [])
+    text = _pair_code(manager, capsys)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+                conv = uuid.uuid4().hex
+                await app.send("default", conv, "first message")
+                r = await app.rename("default", conv, "  Home  ")
+                assert r.status_code == 200 and app.open_conversation(r.json()["conversation"])["title"] == "Home"
+                titles = {c["id"]: c["title"] for c in await app.conversations("default")}
+                assert titles[conv] == "Home"
+                events = (await app.sync("default"))["events"]
+                last = [e["data"] for e in events if e["kind"] == "conversation" and e["data"]["id"] == conv][-1]
+                assert last["title"] == "Home"
+                assert (await app.rename("default", conv, " ")).status_code == 400
+                assert (await app.rename("default", uuid.uuid4().hex, "x")).status_code == 404
+                # A title sealed for another conversation does not fit this one.
+                other = uuid.uuid4().hex
+                env_other = _crypto(adapter).seal_envelope(app.current, app.keks[app.current], b"Hijack",
+                                                           lambda k: _crypto(adapter).title_aad(other, k))
+                hijack = await http.patch(f"/v1/p/default/conversations/{conv}", json={"title": env_other})
+                assert hijack.status_code == 400
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def test_requests_are_signed_both_ways(env, monkeypatch, capsys):
+    """Only calls signed by a paired device pass; replays, changes and stale clocks are refused; answers are signed."""
+    registry, manager, tmp_path = env
+    adapter = _adapter(registry, monkeypatch, [])
+    text = _pair_code(manager, capsys)
+
+    async def flow():
+        assert await adapter.connect()
+        base = f"https://127.0.0.1:{adapter.port}"
+        try:
+            async with httpx.AsyncClient(base_url=base, timeout=10, verify=False) as http, \
+                    httpx.AsyncClient(base_url=base, timeout=10, verify=False) as raw:
+                app = await _paired(http, adapter, text)
+                c = app.c
+                assert (await http.get("/v1/profiles")).status_code == 200  # Signer signs and verifies
+
+                def headers(method, path, body=b"", timestamp=None, nonce=None, device=None):
+                    """Signature headers as an app makes them (optionally with a chosen time, nonce or device)."""
+                    timestamp = timestamp or str(int(time.time()))
+                    nonce = nonce or c.b64e(os.urandom(16))
+                    return {"X-Izmir-Protocol": "1", "X-Izmir-Device": device or app.device_id,
+                            "X-Izmir-Time": timestamp, "X-Izmir-Nonce": nonce,
+                            "X-Izmir-Signature": c.ecdsa_sign(app.sign_key, c.request_string(method, path, timestamp,
+                                                                                          nonce, body))}
+
+                def answer_ok(r, h):
+                    """True when the answer carries Izmir's signature for this request."""
+                    return c.ecdsa_ok(app.server_key, c.response_string(h["X-Izmir-Nonce"], r.status_code,
+                                                                             r.content), r.headers.get("X-Izmir-Signature", ""))
+
+                h = headers("GET", "/v1/profiles")
+                first = await raw.get("/v1/profiles", headers=h)
+                assert first.status_code == 200 and answer_ok(first, h)
+                # A forged or altered answer does not verify.
+                assert not c.ecdsa_ok(app.server_key, c.response_string(h["X-Izmir-Nonce"], 200, b"{}"),
+                                          first.headers["X-Izmir-Signature"])
+                # The same signed request again: a replay.
+                again = await raw.get("/v1/profiles", headers=h)
+                assert again.status_code == 401 and again.json()["error"]["code"] == "replayed" and answer_ok(again, h)
+                # A changed body or path: the signature no longer matches.
+                path = "/v1/p/default/cards/" + "x" * 12 + "/answer"
+                h = headers("POST", path, b'{"value":"yes"}')
+                changed = await raw.post(path, content=b'{"value":"no"}', headers=h)
+                assert changed.status_code == 401 and changed.json()["error"]["code"] == "bad_signature"
+                assert answer_ok(changed, h)  # even refusals carry Izmir's signature
+                h = headers("GET", "/v1/p/default/commands")
+                moved = await raw.get("/v1/profiles", headers=h)
+                assert moved.json()["error"]["code"] == "bad_signature"
+                # A clock more than 5 minutes off: refused, with Izmir's time so the app can adjust.
+                h = headers("GET", "/v1/profiles", timestamp=str(int(time.time()) - 1000))
+                stale = await raw.get("/v1/profiles", headers=h)
+                assert stale.status_code == 401 and stale.json()["error"]["code"] == "bad_time" and answer_ok(stale, h)
+                assert abs(stale.json()["server_time"] - time.time()) < 5
+                app.clock_offset = -1000
+                assert (await http.get("/v1/profiles")).status_code == 401
+                app.clock_offset = 0
+                # Signed with any other key (e.g. copied app data without the hardware key): refused.
+                real, app.sign_key = app.sign_key, ec.generate_private_key(ec.SECP256R1())
+                h = headers("GET", "/v1/profiles")
+                assert (await raw.get("/v1/profiles", headers=h)).json()["error"]["code"] == "bad_signature"
+                app.sign_key = real
+                # Unsigned, or signed for an unknown device.
+                assert (await raw.get("/v1/profiles", headers={"X-Izmir-Protocol": "1"})).status_code == 401
+                h = headers("GET", "/v1/profiles", device="unknown-device")
+                assert (await raw.get("/v1/profiles", headers=h)).json()["error"]["code"] == "unauthorized"
+                # Uploads and downloads go through the same signatures (the body included).
+                conv = uuid.uuid4().hex
+                assert (await app.send("default", conv, "hi")).status_code == 200
+                r, file_id, key = await app.upload("default", conv, b"signed bytes")
+                assert r.status_code == 200
+                assert await app.download("default", file_id, key) == b"signed bytes"
+                # A revoked device gets a signed refusal.
+                _cli(manager, izmir_cmd="revoke", device_id=app.device_id[:6])
+                gone = await http.get("/v1/profiles")
+                assert gone.status_code == 401 and gone.json()["error"]["code"] == "unauthorized"
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def test_old_devices_are_retired(tmp_path, env):
+    """Devices paired before hardware-held keys are kept as revoked, and the KEK rotates."""
+    import sqlite3
+    store_mod = sys.modules[next(m for m in sys.modules if m.endswith("izmir.store"))]
+    path = tmp_path / "old" / "deployment.db"
+    path.parent.mkdir()
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL, "
+               "last_seen REAL, revoked INTEGER NOT NULL DEFAULT 0, device_key BLOB)")
+    db.execute("INSERT INTO devices VALUES ('dev-1', 'Pixel', 1.0, NULL, 0, x'00')")
+    db.commit()
+    db.close()
+    store = store_mod.Store(path, deployment=True)
+    assert [(d["id"], d["revoked"]) for d in store.devices()] == [("dev-1", 1)]
+    assert store.device("dev-1") is None  # cannot sign any call
+    assert len(store.keyring.ids()) == 2  # the first KEK, then the rotation
+    store.close()
+
+
+def test_openapi_spec_is_current_and_bound():
+    """docs/openapi.json is generated from openapi.py, and every route's handler exists in the server."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("izmir_openapi_tool", PLUGIN_DIR / "tools" / "openapi.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    assert (PLUGIN_DIR / "docs" / "openapi.json").read_text() == tool.render(), "run: python tools/openapi.py"
+    server = sys.modules[next(m for m in sys.modules if m.endswith("izmir.server"))]
+    for route in server.ROUTES:
+        owner = server.ProfileApi if route.path.startswith("/v1/p/") else server.Hub
+        assert hasattr(owner, route.handler), f"{route.method} {route.path}: no handler {route.handler}"
+
+
+def test_responses_match_the_openapi_schemas(env, monkeypatch, capsys):
+    """Real responses validate against the schemas in docs/openapi.json (a contract test)."""
+    jsonschema = pytest.importorskip("jsonschema")
+    registry, manager, tmp_path = env
+    adapter = _adapter(registry, monkeypatch, [])
+    text = _pair_code(manager, capsys)
+    doc = json.loads((PLUGIN_DIR / "docs" / "openapi.json").read_text())
+    defs = json.loads(json.dumps(doc["components"]["schemas"]).replace("#/components/schemas/", "#/$defs/"))
+
+    def check(name, value):
+        """Validate one JSON value against a component schema."""
+        jsonschema.Draft202012Validator({"$defs": defs, "$ref": f"#/$defs/{name}"}).validate(value)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                check("Health", (await http.get("/v1/health")).json())
+                bad = await http.post("/v1/pair", json={"epk": "x", "box": "y"}, headers={"X-Izmir-Protocol": "1"})
+                check("Error", bad.json())
+                app = await _paired(http, adapter, text)
+                check("Profiles", (await http.get("/v1/profiles")).json())
+                check("Keys", (await http.get("/v1/keys")).json())
+                check("Commands", (await http.get("/v1/p/default/commands")).json())
+                conv = uuid.uuid4().hex
+                check("MessageResponse", (await app.send("default", conv, "hi")).json())
+                check("Sync", (await http.get("/v1/p/default/sync", params={"cursor": 0})).json())
+                check("ConversationResponse", (await app.rename("default", conv, "Renamed")).json())
+                r, _, _ = await app.upload("default", conv, b"bytes")
+                check("FileResponse", r.json())
+                check("Deleted", (await http.delete(f"/v1/p/default/conversations/{conv}")).json())
+                check("Error", (await http.get("/v1/p/default/commands", headers={"X-Izmir-Protocol": "0"})).json())
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def test_crypto_vectors():
+    """The shared test vectors (tests/vectors.json, also checked by apps) still hold."""
+    import vectors
+    vectors.check(vectors.load_crypto(), json.loads((Path(__file__).parent / "vectors.json").read_text()))
+
+
+def test_pairing_qr_is_drawn_without_libraries():
+    """The built-in QR encoder gives the expected matrix for a pairing text (byte mode, level L; the encoder was
+    checked module for module against the qrcode library)."""
+    import hashlib
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("izmir_qr_test", PLUGIN_DIR / "qr.py")
+    qr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(qr)
+    grid = qr.encode("izmir1.ETE5Mi4xNjguMS4zMDo4NzkwQUJDRC1FRkdIA6YvBI82c1mAnC1GwgSdfXvyaMPAc8RydTyxiiSorSCxyMnKy8zNzs_"
+                     "Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5uc")
+    bits = "".join("1" if c else "0" for row in grid for c in row)
+    assert len(grid) == 41  # version 6: a whole pairing text stays small
+    assert hashlib.sha256(bits.encode()).hexdigest() == "ea1955133339364c22f09fd0f6eb20cc005a17077b131658fe33e4881c2e7a79"
+    lines = qr.terminal("hello izmir").splitlines()
+    assert len(lines) == (21 + 4 + 1) // 2 and all(line.endswith("\x1b[0m") for line in lines)

@@ -1,0 +1,38 @@
+# Izmir
+
+A [Hermes Agent](https://github.com/NousResearch/hermes-agent) platform plugin that serves chat apps directly from
+the Hermes gateway, with no backend in between. Any app that speaks the protocol can use it;
+[Purpie](https://github.com/serkanmulayim/purpie) (Android) is the first.
+
+```mermaid
+flowchart LR
+    App["App"] -- "HTTPS (pinned)<br/>+ end-to-end encryption" --> Izmir["Izmir<br/>(in the Hermes gateway)"]
+    Izmir --> P1["Profile A"]
+    Izmir --> P2["Profile B"]
+```
+
+- End-to-end encrypted messages, chat names and files (AES-256-GCM), over pinned HTTPS.
+- QR pairing; every call signed by a key held in the phone's hardware, every answer signed by Izmir; revoke any
+  device at once.
+- One listener per Hermes, shared by every served profile; each profile keeps its own chats.
+- Sync with no loss while offline, delivery status, typing, approval and question cards, files both ways.
+
+**Status:** early development.
+
+## Install
+
+On the Hermes machine:
+
+```
+hermes plugins install serkanmulayim/izmir     # answer y to enable it
+hermes izmir setup                             # the phone's address and which profiles to serve
+hermes gateway restart
+hermes izmir pair                              # QR for your app (one use, 5 minutes)
+```
+
+Docs: [setup](docs/chapters/setup.md), [encryption and pairing protocol](docs/chapters/encryption-and-pairing-protocol.md),
+[API](docs/chapters/api.md), [security](docs/chapters/security.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

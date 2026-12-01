@@ -1,0 +1,186 @@
+"""Izmir's HTTP API as data: the route table the server registers, and the OpenAPI 3.1 document built from it.
+
+One source of truth: ``server.py`` binds its handlers from ``ROUTES``, and ``document()`` describes the same
+routes, so the spec and the server cannot drift apart. ``tools/openapi.py`` writes ``docs/openapi.json`` from
+``document()``; the tests check that the file is current and that real responses match these schemas.
+No imports beyond the standard library, so tools can load this file on its own.
+"""
+
+from typing import Any, NamedTuple, Optional
+
+
+class Route(NamedTuple):
+    """One API route: how the server binds it and how the spec describes it."""
+
+    method: str  # HTTP method
+    path: str  # aiohttp path template, e.g. /v1/p/{profile}/sync
+    handler: str  # handler method name (on the hub, or on a profile's API under /v1/p/{profile})
+    signed: bool  # needs request signing; its response is signed
+    summary: str  # one line for the spec
+    request: Optional[str]  # request body schema name ("binary" = raw encrypted bytes), or None
+    response: str  # 200 response schema name ("binary" = raw encrypted bytes)
+    errors: tuple[int, ...] = ()  # error statuses specific to this route
+
+
+ROUTES: tuple[Route, ...] = (
+    Route("GET", "/v1/health", "health", False, "Izmir's version and the protocols it serves", None, "Health"),
+    Route("POST", "/v1/pair", "pair", False, "Pairing handshake (sealed boxes; see the encryption and pairing "
+          "protocol)", "PairBoxes", "PairBoxes", (400, 403, 429)),
+    Route("GET", "/v1/profiles", "list_profiles", True, "Profiles this Hermes serves", None, "Profiles"),
+    Route("GET", "/v1/keys", "keys", True, "Every KEK, locked to this device's agreement key", None, "Keys"),
+    Route("GET", "/v1/p/{profile}/commands", "commands", True, "The profile's slash commands", None, "Commands",
+          (404,)),
+    Route("DELETE", "/v1/p/{profile}/conversations/{item_id}", "delete_conversation", True,
+          "Delete a conversation (and Hermes's sessions of it)", None, "Deleted", (404,)),
+    Route("PATCH", "/v1/p/{profile}/conversations/{item_id}", "rename_conversation", True,
+          "Rename a conversation (sealed title)", "RenameRequest", "ConversationResponse", (400, 404, 410)),
+    Route("POST", "/v1/p/{profile}/messages", "send", True, "Send a message (idempotent on id)", "SendRequest",
+          "MessageResponse", (400, 404, 410, 413)),
+    Route("GET", "/v1/p/{profile}/sync", "sync", True, "Events after a cursor; long-poll up to wait seconds", None,
+          "Sync", (400, 404)),
+    Route("GET", "/v1/p/{profile}/files/{item_id}", "download", True, "Download an encrypted file", None, "binary",
+          (404,)),
+    Route("POST", "/v1/p/{profile}/files", "upload", True, "Upload an encrypted file", "binary", "FileResponse",
+          (400, 404, 409, 410, 413)),
+    Route("POST", "/v1/p/{profile}/cards/{item_id}/answer", "answer_card", True,
+          "Answer an approval or question card", "CardAnswer", "MessageResponse", (400, 403, 404, 409)),
+)
+
+_STR = {"type": "string"}  # a JSON string
+_B64 = {"type": "string", "description": "base64url, no padding"}  # binary data as text
+_NUM = {"type": "number"}  # a JSON number
+
+
+def _obj(props: dict[str, Any], required: Optional[list[str]] = None, extra: bool = True) -> dict[str, Any]:
+    """An object schema; ``required`` defaults to every property."""
+    out: dict[str, Any] = {"type": "object", "properties": props,
+                           "required": list(props) if required is None else required}
+    if not extra:
+        out["additionalProperties"] = False
+    return out
+
+
+def _ref(name: str) -> dict[str, str]:
+    """A reference to a component schema."""
+    return {"$ref": f"#/components/schemas/{name}"}
+
+
+SCHEMAS: dict[str, Any] = {
+    "Error": _obj({"error": _obj({"code": _STR, "message": _STR}),
+                   "server_time": {"type": "integer", "description": "only with bad_time"}}, ["error"]),
+    "Health": _obj({"server": {"const": "izmir"}, "version": _STR,
+                    "protocol": _obj({"min": {"type": "integer"}, "max": {"type": "integer"},
+                                      "deprecated": {"type": "array", "items": {"type": "integer"}}})}),
+    "PairBoxes": _obj({"epk": {**_B64, "description": "one-time public key, uncompressed P-256, base64url"},
+                       "box": {**_B64, "description": "AES-256-GCM sealed JSON: IV | ciphertext | tag, base64url"}}),
+    "Keys": _obj({"current": {**_STR, "description": "id of the KEK for new items"},
+                  "epk": {**_B64, "description": "Izmir's one-time public key for this delivery"},
+                  "keys": {"type": "array", "items": _obj({"id": _STR, "key": {
+                      **_B64, "description": "KEK sealed with HKDF(ECDH(x, agreement key), \"kek\")"}})}}),
+    "Profiles": _obj({"profiles": {"type": "array", "items": _obj({"id": _STR, "name": _STR})}}),
+    "Commands": _obj({"commands": {"type": "array", "items": _obj(
+        {"name": _STR, "description": _STR, "args": _STR}, ["name"])}}),
+    "Envelope": _obj({"v": {"const": 1}, "kek": _STR, "dek": _B64, "ct": _B64}),
+    "Message": _obj({"id": _STR, "conversation_id": _STR, "sender": {"enum": ["user", "agent"]},
+                     "type": {"enum": ["text", "file", "card", "metrics"]}, "enc": _ref("Envelope"),
+                     "status": {"enum": ["sent", "delivered", "failed"]}, "created": _NUM}),
+    "MessageResponse": _obj({"message": _ref("Message")}),
+    "SendRequest": _obj({"id": _STR, "conversation_id": _STR, "type": {"enum": ["text", "file"]},
+                         "enc": _ref("Envelope")}),
+    "Conversation": _obj({"id": _STR, "title": _ref("Envelope"), "created": _NUM, "updated": _NUM}),
+    "ConversationResponse": _obj({"conversation": _ref("Conversation")}),
+    "RenameRequest": _obj({"title": _ref("Envelope")}),
+    "Deleted": _obj({"hermes_session": {"enum": ["deleted", "pending"]}}),
+    "Event": _obj({"seq": {"type": "integer"},
+                   "kind": {"type": "string", "description": "message, status, conversation, conversation_deleted; "
+                                                             "apps ignore unknown kinds"},
+                   "data": {"type": "object"}}),
+    "Sync": _obj({"events": {"type": "array", "items": _ref("Event")}, "cursor": {"type": "integer"},
+                  "more": {"type": "boolean"}, "typing": {"type": "array", "items": _STR}}),
+    "FileResponse": _obj({"file": _obj({"id": _STR, "size": {"type": "integer"}})}),
+    "CardAnswer": _obj({"value": {**_STR, "description": "one option value, or \"other\""}}),
+}
+
+_PARAMS: dict[str, Any] = {
+    "Protocol": {"name": "X-Izmir-Protocol", "in": "header", "required": True, "schema": {"type": "integer"},
+                 "description": "The protocol version the app speaks"},
+    "Device": {"name": "X-Izmir-Device", "in": "header", "required": True, "schema": _STR,
+               "description": "device_id from pairing"},
+    "Time": {"name": "X-Izmir-Time", "in": "header", "required": True, "schema": _STR,
+             "description": "Unix time in seconds; within 5 minutes of Izmir's clock"},
+    "Nonce": {"name": "X-Izmir-Nonce", "in": "header", "required": True, "schema": _STR,
+              "description": "16 random bytes, base64url, never reused"},
+    "Signature": {"name": "X-Izmir-Signature", "in": "header", "required": True, "schema": _STR,
+                  "description": "ECDSA P-256/SHA-256 (DER, base64url) by the device's signing key over "
+                                 "izmir/v1|req|METHOD|path?query|time|nonce|body hash"},
+    "profile": {"name": "profile", "in": "path", "required": True, "schema": _STR,
+                "description": "profile id (default = the main profile)"},
+    "item_id": {"name": "item_id", "in": "path", "required": True,
+                "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$"}},
+    "cursor": {"name": "cursor", "in": "query", "schema": {"type": "integer", "default": 0},
+               "description": "events after this sequence number; -1 = only the latest cursor"},
+    "wait": {"name": "wait", "in": "query", "schema": {"type": "integer", "minimum": 0, "maximum": 600},
+             "description": "seconds to wait for news (long-poll)"},
+    "conversation_id": {"name": "conversation_id", "in": "query", "required": True, "schema": _STR},
+    "id": {"name": "id", "in": "query", "required": True, "schema": _STR, "description": "the file id"},
+}
+
+_RESPONSE_SIGNATURE = {"X-Izmir-Signature": {
+    "schema": _STR, "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"}}
+
+
+def _content(schema: str) -> dict[str, Any]:
+    """Request or response content for a schema name."""
+    if schema == "binary":
+        return {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+    return {"application/json": {"schema": _ref(schema)}}
+
+
+def _operation(route: Route) -> dict[str, Any]:
+    """The OpenAPI operation of one route."""
+    params = [{"$ref": "#/components/parameters/Protocol"}] if route.path != "/v1/health" else []
+    if route.signed:
+        params += [{"$ref": f"#/components/parameters/{n}"} for n in ("Device", "Time", "Nonce", "Signature")]
+    for name in ("profile", "item_id"):
+        if "{" + name + "}" in route.path:
+            params.append({"$ref": f"#/components/parameters/{name}"})
+    if route.handler == "sync":
+        params += [{"$ref": "#/components/parameters/cursor"}, {"$ref": "#/components/parameters/wait"}]
+    if route.handler == "upload":
+        params += [{"$ref": "#/components/parameters/conversation_id"}, {"$ref": "#/components/parameters/id"}]
+    ok: dict[str, Any] = {"description": "OK", "content": _content(route.response)}
+    if route.signed:
+        ok["headers"] = _RESPONSE_SIGNATURE
+    responses: dict[str, Any] = {"200": ok}
+    statuses = set(route.errors) | ({401} if route.signed else set()) | ({426} if route.path != "/v1/health" else set())
+    for status in sorted(statuses):
+        responses[str(status)] = {"description": "Error (see the API errors)", "content": _content("Error")}
+    op: dict[str, Any] = {"operationId": route.handler, "summary": route.summary, "parameters": params,
+                          "responses": responses}
+    if route.request:
+        op["requestBody"] = {"required": True, "content": _content(route.request)}
+    if route.signed:
+        op["security"] = [{"izmirSignature": []}]
+    return op
+
+
+def document(version: str = "") -> dict[str, Any]:
+    """The OpenAPI 3.1 document of Izmir's API."""
+    paths: dict[str, Any] = {}
+    for route in ROUTES:
+        paths.setdefault(route.path, {})[route.method.lower()] = _operation(route)
+    return {
+        "openapi": "3.1.0",
+        "info": {"title": "Izmir API", "version": version or "0",
+                 "description": "Chat API an app speaks to Izmir. Keys, encryption, pairing and signing: "
+                                "docs/chapters/encryption-and-pairing-protocol.md."},
+        "paths": paths,
+        "components": {
+            "schemas": SCHEMAS,
+            "parameters": _PARAMS,
+            "securitySchemes": {"izmirSignature": {
+                "type": "apiKey", "in": "header", "name": "X-Izmir-Signature",
+                "description": "Not a secret key: an ECDSA signature per request, with X-Izmir-Device, "
+                               "X-Izmir-Time and X-Izmir-Nonce. See the encryption and pairing protocol."}},
+        },
+    }

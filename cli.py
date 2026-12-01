@@ -1,0 +1,387 @@
+"""`hermes izmir …`: enable or disable a profile, pair phones, list and revoke devices, rotate keys.
+
+Settings live in two places: deployment-wide (listen address and port, the address apps use) in
+``<main HERMES_HOME>/plugin-data/izmir/config.json``, shared by every profile; and per profile only whether
+Izmir is enabled and the name shown in the app (the profile's ``.env``).
+
+Izmir is installed once, in the main profile. ``setup <profile>`` links that one copy into another
+profile (``<profile>/plugins/izmir`` → the main copy), so one ``hermes plugins update izmir`` updates every
+profile; each profile keeps its own chats in its own ``plugin-data/izmir``.
+"""
+
+import argparse
+import importlib.util
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+from . import crypto, qr
+from .store import PAIR_CODE_TTL_S, Store, devices_store, load_shared_config, profile_id, save_shared_config
+
+DEFAULT_PORT = 8790  # same default as the adapter
+DEFAULT_HOST = "127.0.0.1"  # loopback only; a tunnel or proxy exposes it
+LOOPBACK = ("127.0.0.1", "localhost", "::1")  # addresses that stay on this machine
+
+
+def setup(parser: argparse.ArgumentParser) -> None:
+    """Define `hermes izmir` subcommands."""
+    sub = parser.add_subparsers(dest="izmir_cmd", required=True)
+    s = sub.add_parser("setup", help="Enable Izmir for this profile; the first setup also sets the shared settings")
+    s.add_argument("--port", type=int, default=None,
+                   help=f"Port Izmir listens on, shared by all profiles (default {DEFAULT_PORT}; asks before "
+                        "changing an existing one)")
+    s.add_argument("--host", default=None,
+                   help=f"Address Izmir listens on, shared by all profiles (default {DEFAULT_HOST}: this machine "
+                        "only, reached through a tunnel; 0.0.0.0: every network of this machine)")
+    s.add_argument("--app-address", default=None,
+                   help="host:port your phone uses to reach Izmir (e.g. a LAN IP, a Tailscale name, or the "
+                        "machine running the tunnel). Put in the pairing QR so the app needs no typing")
+    s.add_argument("--name", default="", help="Name of this profile in the app (default: the profile name)")
+    s.add_argument("--yes", action="store_true", help="Change the shared address or port without asking")
+    s.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)  # used for linked profiles
+    s.add_argument("profile", nargs="?", default=None,
+                   help="Another profile to enable: links this Izmir into it (run from the main profile, where "
+                        "Izmir is installed). Leave out to set up this profile")
+    d = sub.add_parser("disable", help="Stop serving this profile in the app (the others keep running)")
+    d.add_argument("profile", nargs="?", default=None,
+                   help="Another profile to disable and unlink (run from the main profile)")
+    sub.add_parser("status", help="Show the shared settings and whether this profile is enabled")
+    sub.add_parser("pair", help=f"Show a pairing QR and text for a new phone (all Izmir profiles; valid "
+                                f"{PAIR_CODE_TTL_S // 60} minutes, single use)")
+    sub.add_parser("devices", help="List paired devices")
+    r = sub.add_parser("revoke", help="Revoke a paired device (also starts a new encryption key)")
+    r.add_argument("device_id", help="Device id or its first characters (see the devices command)")
+    sub.add_parser("rotate-keys", help="Start a new encryption key for new messages (old ones stay readable)")
+
+
+def profile_values(name: str) -> dict[str, str]:
+    """Env values that enable Izmir for this profile."""
+    values = {"IZMIR_ENABLED": "true", "IZMIR_ALLOWED_USERS": "owner"}
+    if name:
+        values["IZMIR_NAME"] = name
+    return values
+
+
+def settle_shared(host: Optional[str], port: Optional[int], confirm: Callable[[str], bool],
+                  app_address: Optional[str] = None) -> dict:
+    """Shared settings after this setup: address and port kept unless a change is asked for and confirmed."""
+    if port is not None and not 1 <= port <= 65535:
+        raise SystemExit("izmir: --port must be 1-65535")
+    current = load_shared_config()
+    if current is None:
+        chosen = {"host": host or DEFAULT_HOST, "port": port or DEFAULT_PORT, "app_address": app_address or ""}
+        save_shared_config(chosen["host"], chosen["port"], chosen["app_address"])
+        print(f"Shared Izmir listener set to {chosen['host']}:{chosen['port']} (used by every profile).")
+        return chosen
+    if app_address is not None and app_address != current["app_address"]:
+        save_shared_config(current["host"], current["port"], app_address)
+        current["app_address"] = app_address
+        print(f"Address for apps set to {app_address or '(none: the app asks for it)'}.")
+    wanted = {"host": host or current["host"], "port": port or current["port"]}
+    if (wanted["host"], wanted["port"]) == (current["host"], current["port"]):
+        print(f"Izmir already listens on {current['host']}:{current['port']} for this Hermes; keeping it.")
+        return current
+    question = (f"Izmir already listens on {current['host']}:{current['port']} for every profile. "
+                f"Change it to {wanted['host']}:{wanted['port']} for all of them?")
+    if not confirm(question):
+        print(f"Kept {current['host']}:{current['port']}.")
+        return current
+    save_shared_config(wanted["host"], wanted["port"])
+    print(f"Shared Izmir listener changed to {wanted['host']}:{wanted['port']}. Update your tunnel if it points "
+          "at the old port.")
+    return {**current, **wanted}
+
+
+MESSAGING_HINT = ("Izmir needs Hermes's messaging libraries, which are not installed. Add them with: "
+                  "hermes pm install --extra messaging")
+
+
+def messaging_missing() -> bool:
+    """True when aiohttp (Hermes's [messaging] extra) is not installed."""
+    return importlib.util.find_spec("aiohttp") is None
+
+
+def _root_home() -> Path:
+    """The main Hermes home (where Izmir is installed once)."""
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+    return home.parent.parent if home.parent.name == "profiles" else home
+
+
+def _profile_home(name: str) -> Path:
+    """Home folder of a profile by name ("default" = the main home); exits if it does not exist."""
+    root = _root_home()
+    home = root if name == "default" else root / "profiles" / name
+    if not home.is_dir():
+        raise SystemExit(f"izmir: no profile named '{name}' (see `hermes profile list`)")
+    return home
+
+
+def _run_hermes(profile: str, *args: str) -> None:
+    """Run `hermes [-p profile] <args>` as a child process; exits if it fails."""
+    from hermes_cli.chat_launch import hermes_command
+    argv = hermes_command((["-p", profile] if profile != "default" else []) + list(args))
+    done = subprocess.run(argv, capture_output=True, text=True)  # its output is shown only when it fails
+    if done.returncode != 0:
+        print(done.stdout + done.stderr)
+        raise SystemExit(f"izmir: `hermes {'-p ' + profile + ' ' if profile != 'default' else ''}{' '.join(args)}` failed")
+
+
+def link_into(name: str) -> Path:
+    """Link this Izmir into profile ``name`` (``<profile>/plugins/izmir`` → this copy); returns the link."""
+    source = Path(__file__).resolve().parent
+    link = _profile_home(name) / "plugins" / "izmir"
+    if link.is_symlink():
+        if link.resolve() == source:
+            return link
+        link.unlink()  # points elsewhere (an old location): repoint it
+    elif link.exists():
+        raise SystemExit(f"izmir: profile '{name}' has its own copy of Izmir. Remove it first: "
+                         f"hermes -p {name} plugins remove izmir")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(source, link, target_is_directory=True)
+    return link
+
+
+def _setup_other(args: argparse.Namespace) -> None:
+    """`setup NAME`: link Izmir into profile NAME, enable the plugin there, then run setup in NAME."""
+    name = args.profile
+    if name == profile_id():
+        raise SystemExit("izmir: that is this profile; run setup without a profile name")
+    link_into(name)
+    _run_hermes(name, "plugins", "enable", "izmir")
+    forwarded = ["izmir", "setup"]
+    for flag, value in (("--host", args.host), ("--port", args.port), ("--app-address", args.app_address),
+                        ("--name", args.name or None)):
+        if value is not None:
+            forwarded += [flag, str(value)]
+    if args.yes:
+        forwarded.append("--yes")
+    _run_hermes(name, *forwarded, "--quiet")
+
+
+def _disable_other(name: str) -> None:
+    """`disable NAME`: stop serving profile NAME, disable the plugin there and remove the link."""
+    link = _profile_home(name) / "plugins" / "izmir"
+    if not link.is_symlink():
+        if not link.exists():
+            raise SystemExit(f"izmir: profile '{name}' does not use Izmir; nothing to disable.")
+        raise SystemExit(f"izmir: profile '{name}' has its own copy of Izmir. Use: hermes -p {name} izmir disable")
+    _run_hermes(name, "izmir", "disable")
+    _run_hermes(name, "plugins", "disable", "izmir")
+    link.unlink()
+    print(f"Izmir unlinked from profile '{name}'.")
+
+
+def _cmd() -> str:
+    """`hermes [-p <profile>] izmir` for this profile, as the user would type it."""
+    pid = profile_id()
+    return "hermes izmir" if pid == "default" else f"hermes -p {pid} izmir"
+
+
+def _ask(question: str) -> bool:
+    """Yes/no question on the terminal (no on EOF)."""
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+
+
+def print_pair_code(store: Store) -> str:
+    """Create a pairing code, print its QR and pairing text; returns the code."""
+    code = store.new_pair_code()
+    shared = load_shared_config() or {}
+    text = crypto.pairing_text(shared.get("app_address", ""), code, store.keyring.public,
+                               store.keyring.tls_fingerprint)
+    print()
+    print(qr.terminal(text))
+    print(f"  Scan this in your Izmir app, or paste the text:\n\n  {text}\n")
+    print(f"  Valid for {PAIR_CODE_TTL_S // 60} minutes, single use. Pairs with every Izmir profile of this Hermes.")
+    if not shared.get("app_address"):
+        print(f"  No address for apps is set, so the app will ask for it. Set it once with "
+              f"`{_cmd()} setup --app-address <host:port>`.")
+    print()
+    return code
+
+
+def _ago(ts) -> str:
+    """'5 min ago'-style text for an epoch time (or 'never')."""
+    if not ts:
+        return "never"
+    minutes = int((time.time() - ts) // 60)
+    return "just now" if minutes < 1 else f"{minutes} min ago" if minutes < 120 else f"{minutes // 60} h ago"
+
+
+def _enabled() -> bool:
+    """Whether this profile has Izmir enabled (IZMIR_ENABLED)."""
+    from hermes_cli.config import get_env_value
+    return (get_env_value("IZMIR_ENABLED") or "").strip().lower() in ("1", "true", "yes")
+
+
+def _profiles() -> list[tuple[str, bool]]:
+    """Every profile of this Hermes ("default" first) and whether Izmir is enabled in it (its .env)."""
+    root = _root_home()
+    homes = [("default", root)] + [(p.name, p) for p in sorted((root / "profiles").glob("*")) if p.is_dir()]
+    out = []
+    for name, home in homes:
+        try:
+            lines = (home / ".env").read_text().splitlines()
+        except OSError:
+            lines = []
+        flag = next((l.split("=", 1)[1].strip().strip('"').lower() for l in lines if l.startswith("IZMIR_ENABLED=")), "")
+        out.append((name, flag in ("1", "true", "yes")))
+    return out
+
+
+def with_port(address: str, port: int) -> str:
+    """``address`` as host:port; a bare host gets ``port`` (said on screen). Empty stays empty."""
+    address = address.strip()
+    if not address or address.rsplit(":", 1)[-1].isdigit():
+        return address
+    print(f"  No port given: using {address}:{port}.")
+    return f"{address}:{port}"
+
+
+def _prompt(question: str, default: str = "") -> str:
+    """One answer from the terminal ("" on EOF); Enter keeps the default."""
+    try:
+        answer = input(f"{question}{f' [{default}]' if default else ''}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        raise SystemExit("izmir: setup cancelled")
+    return answer or default
+
+
+def interactive_setup_all() -> None:
+    """`hermes izmir setup` with no arguments: the shared settings once, then which profiles to serve."""
+    from hermes_cli.gateway_setup_wizard import save_env_values
+    print("Izmir setup. Enter keeps the value in brackets.\n")
+    shared = load_shared_config()
+    port = (shared or {}).get("port", DEFAULT_PORT)
+    if shared is None:
+        print("How will your phone reach this Hermes?")
+        print("  1) Through a tunnel (recommended when Hermes runs in a VM or on a server)")
+        print("     Izmir accepts connections from this machine only. A tunnel carries the phone's traffic here:")
+        print(f"     - SSH, on a computer the phone can reach: ssh -N -g -L {port}:127.0.0.1:{port} <user>@<this machine>")
+        print(f"     - Tailscale, on this machine:            tailscale serve --bg --tcp={port} tcp://127.0.0.1:{port}")
+        print("  2) Directly")
+        print(f"     Izmir accepts connections on every network of this machine, at port {port}. The phone connects")
+        print("     to this machine itself: its LAN IP on the same Wi-Fi, or a public IP or host name with the port")
+        print("     forwarded to it.")
+        direct = _prompt("Choose 1 or 2", "1") == "2"
+        host = "0.0.0.0" if direct else DEFAULT_HOST
+    else:
+        direct = shared["host"] not in LOOPBACK
+        host = shared["host"]
+        print(f"Izmir listens on {shared['host']}:{shared['port']} (change with --host/--port).")
+    print("\nThe address your phone dials, as host:port. It goes into the pairing QR; leave empty to type it in the app.")
+    if direct:
+        print(f"  This machine's LAN IP (e.g. 192.168.1.20:{port}), or its public IP or host name")
+        print(f"  (e.g. hermes.example.com:{port}).")
+    else:
+        print(f"  SSH tunnel: the IP of the computer running it and the tunnel's port (e.g. 192.168.1.30:{port}).")
+        print(f"  Tailscale: this machine's Tailscale name (e.g. my-hermes:{port}).")
+    app_address = with_port(_prompt("Address for your phone (host:port)", (shared or {}).get("app_address", "")),
+                            (shared or {}).get("port", DEFAULT_PORT))
+    settle_shared(host, None, lambda q: True, app_address)
+    profiles = _profiles()
+    print("\nProfiles of this Hermes:")
+    for i, (name, on) in enumerate(profiles, 1):
+        print(f"  {i}) {name}{'  (served)' if on else ''}")
+    current = ",".join(str(i) for i, (_, on) in enumerate(profiles, 1) if on)
+    answer = _prompt("Profiles to serve in the app (numbers, comma-separated)", current)
+    try:
+        chosen = {profiles[int(x) - 1][0] for x in answer.replace(" ", "").split(",") if x}
+    except (ValueError, IndexError):
+        raise SystemExit("izmir: answer with the numbers from the list, e.g. 1,3")
+    for name, on in profiles:
+        if name in chosen and not on:
+            label = _prompt(f"Name of '{name}' in the app", name if name != "default" else "Hermes")
+            label = "" if label in (name, "Hermes") else label
+            if name == profile_id():
+                save_env_values(**profile_values(label))
+            else:
+                _setup_other(argparse.Namespace(profile=name, name=label, host=None, port=None, app_address=None,
+                                                yes=False))
+            print(f"  ✓ {name} is served.")
+        elif on and name not in chosen:
+            if name == profile_id():
+                save_env_values(IZMIR_ENABLED="false")
+            else:
+                _disable_other(name)
+            print(f"  ✓ {name} is no longer served.")
+    print("\nDone. Restart the gateway: hermes gateway restart")
+    print(f"Then pair your phone: {_cmd()} pair")
+
+
+def handle(args: argparse.Namespace) -> None:
+    """Run the chosen subcommand."""
+    if args.izmir_cmd == "setup" and getattr(args, "profile", None):
+        _setup_other(args)
+        return
+    if (args.izmir_cmd == "setup" and not any(getattr(args, k, None) for k in ("host", "port", "app_address", "name",
+                                                                               "yes", "quiet"))
+            and os.isatty(0) and os.isatty(1)):
+        if messaging_missing():
+            raise SystemExit(f"izmir: {MESSAGING_HINT}")
+        interactive_setup_all()
+        return
+    if args.izmir_cmd == "disable" and getattr(args, "profile", None):
+        _disable_other(args.profile)
+        return
+    if args.izmir_cmd in ("setup", "disable", "status"):
+        from hermes_cli.gateway_setup_wizard import save_env_values
+        if args.izmir_cmd == "setup":
+            if messaging_missing():
+                raise SystemExit(f"izmir: {MESSAGING_HINT}")
+            shared = settle_shared(args.host, args.port, (lambda q: True) if args.yes else _ask, args.app_address)
+            save_env_values(**profile_values(args.name))
+            if getattr(args, "quiet", False):
+                return
+            print(f"Izmir enabled for profile '{profile_id()}'. Restart the gateway: hermes gateway restart. "
+                  f"Then pair: {_cmd()} pair")
+            if shared["host"] in LOOPBACK:
+                port = shared["port"]
+                print(f"Izmir listens on this machine only (127.0.0.1:{port}). To reach it from a phone, pick one:")
+                print(f"  Direct:     {_cmd()} setup --host 0.0.0.0 --yes   (LAN, or a public IP/host name)")
+                print(f"  Tailscale:  tailscale serve --bg --tcp={port} tcp://127.0.0.1:{port}   (as an administrator)")
+                print(f"  SSH tunnel: ssh -N -g -L {port}:127.0.0.1:{port} <user>@<this machine>   (on a computer the phone can reach)")
+            if not shared.get("app_address"):
+                print(f"Tip: `{_cmd()} setup --app-address <host:port>` puts the phone's address into the pairing QR.")
+        elif args.izmir_cmd == "disable":
+            save_env_values(IZMIR_ENABLED="false")
+            print(f"Izmir disabled for profile '{profile_id()}'. Restart the gateway: hermes gateway restart. "
+                  "The listener closes when no profile uses it.")
+        else:
+            shared = load_shared_config()
+            where = f"{shared['host']}:{shared['port']}" if shared else f"not set up (run `{_cmd()} setup`)"
+            print(f"Shared listener:  {where}")
+            print(f"Address for apps: {(shared or {}).get('app_address') or '(not set; the app asks for it)'}")
+            print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")
+            if messaging_missing():
+                print(MESSAGING_HINT)
+        return
+    store = devices_store()  # devices, codes and keys are shared by all profiles of this Hermes
+    try:
+        if args.izmir_cmd == "pair":
+            print_pair_code(store)
+        elif args.izmir_cmd == "devices":
+            rows = store.devices()
+            if not rows:
+                print(f"No paired devices. Run `{_cmd()} pair`.")
+            for d in rows:
+                state = "revoked" if d["revoked"] else f"last seen {_ago(d['last_seen'])}"
+                print(f"  {d['id'][:12]}  {d['name']:<24}  {state}")
+        elif args.izmir_cmd == "revoke":
+            count = store.revoke_device(args.device_id)
+            print(f"Revoked {count} device(s); new messages use a new key." if count
+                  else "No active device with that id.")
+        elif args.izmir_cmd == "rotate-keys":
+            store.keyring.rotate()
+            print("New encryption key started. Paired apps fetch it automatically; older messages stay readable.")
+    finally:
+        store.close()
