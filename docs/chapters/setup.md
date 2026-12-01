@@ -64,10 +64,19 @@ hermes izmir revoke <id>          # lock a phone out now; also starts a new encr
 hermes izmir rotate-keys          # new encryption key for new messages
 hermes izmir disable <profile>    # stop serving one profile
 hermes plugins update izmir       # update for every profile, then: hermes gateway restart
+hermes izmir purge                # delete Izmir's data for every profile (see below)
 ```
 
-Apps fetch new keys by themselves; older messages stay readable. To remove Izmir: `hermes izmir disable
-<profile>` for each served profile, then `hermes plugins remove izmir`.
+Apps fetch new keys by themselves; older messages stay readable.
+
+**Removing Izmir.** `hermes plugins remove izmir` deletes Izmir's code only; its data (paired devices, keys, chats)
+stays in `plugin-data`, so a reinstall keeps every phone paired. To remove everything:
+1. `hermes izmir disable <profile>` for each served profile (and `hermes izmir disable` for the main one), then
+   `hermes gateway restart`.
+2. Optionally `hermes izmir purge`: it deletes Izmir's data folders for every profile, and nothing else. It refuses
+   while a profile still serves Izmir or Izmir still answers on its port, shows what it will delete, and asks
+   twice. There is no backup: every phone must pair again. `--dry-run` only shows what it would delete.
+3. `hermes plugins remove izmir`.
 
 ## 5. Settings and files
 

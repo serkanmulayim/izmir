@@ -858,6 +858,142 @@ def test_responses_match_the_openapi_schemas(env, monkeypatch, capsys):
     asyncio.run(flow())
 
 
+def _load_purge():
+    """The plugin's purge.py on its own (standard library only)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("izmir_purge_test", PLUGIN_DIR / "purge.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _purge_home(tmp_path):
+    """A Hermes root with Izmir data in the main home and two profiles, plus files purge must never touch."""
+    root = tmp_path / "hermes"
+    for home in (root, root / "profiles" / "work", root / "profiles" / "home"):
+        (home / "plugin-data" / "izmir").mkdir(parents=True)
+        (home / "plugin-data" / "izmir" / "chats.db").write_bytes(b"x")
+        (home / "plugin-data" / "other-plugin").mkdir(parents=True)
+        (home / "plugin-data" / "other-plugin" / "keep.json").write_text("{}")
+        (home / ".env").write_text("IZMIR_ENABLED=false\nOTHER=1\n")
+    (root / "state.db").write_bytes(b"hermes")
+    return root
+
+
+def test_purge_refuses_while_in_use_and_asks_twice(tmp_path, capsys):
+    """purge refuses while Izmir is served or listening, changes nothing on a dry run or a wrong answer, and then
+    deletes only Izmir's data folders."""
+    purge = _load_purge()
+    root = _purge_home(tmp_path)
+    izmir_dirs = [root / "plugin-data" / "izmir", root / "profiles" / "work" / "plugin-data" / "izmir",
+                  root / "profiles" / "home" / "plugin-data" / "izmir"]
+
+    def answers(*replies):
+        """An ask() that gives these replies in turn."""
+        it = iter(replies)
+        return lambda _q: next(it)
+
+    # Still served: an enabled profile, or a profile linked to the shared install.
+    (root / "profiles" / "work" / ".env").write_text("IZMIR_ENABLED=true\n")
+    with pytest.raises(SystemExit, match="work"):
+        purge.run({"HERMES_HOME": str(root)}, None, ask=answers(), interactive=True)
+    (root / "profiles" / "work" / ".env").write_text("IZMIR_ENABLED=false\nOTHER=1\n")
+    (root / "profiles" / "home" / "plugins").mkdir()
+    (root / "profiles" / "home" / "plugins" / "izmir").symlink_to(root)
+    with pytest.raises(SystemExit, match="home"):
+        purge.run({"HERMES_HOME": str(root)}, None, ask=answers(), interactive=True)
+    (root / "profiles" / "home" / "plugins" / "izmir").unlink()
+
+    # Still listening on its port.
+    import socket
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    try:
+        with pytest.raises(SystemExit, match="answers on port"):
+            purge.run({"HERMES_HOME": str(root)}, ("127.0.0.1", server.getsockname()[1]), ask=answers(), interactive=True)
+    finally:
+        server.close()
+
+    # A link where a data folder should be: refused, its target untouched.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious").write_text("keep")
+    real = root / "profiles" / "home" / "plugin-data" / "izmir"
+    real.rename(tmp_path / "moved")
+    real.symlink_to(outside)
+    with pytest.raises(SystemExit, match="link"):
+        purge.run({"HERMES_HOME": str(root)}, None, ask=answers(), interactive=True)
+    assert (outside / "precious").exists()
+    real.unlink()
+    (tmp_path / "moved").rename(real)
+
+    # Dry run, no terminal, and wrong answers: nothing deleted.
+    assert purge.run({"HERMES_HOME": str(root)}, None, dry_run=True) == 0
+    with pytest.raises(SystemExit, match="terminal"):
+        purge.run({"HERMES_HOME": str(root)}, None, ask=answers(), interactive=False)
+    assert purge.run({"HERMES_HOME": str(root)}, None, ask=answers("purge"), interactive=True) == 0
+    assert purge.run({"HERMES_HOME": str(root)}, None, ask=answers("purge izmir", "yes"), interactive=True) == 0
+    assert all(d.exists() for d in izmir_dirs)
+
+    # Both phrases: only Izmir's folders go.
+    assert purge.run({"HERMES_HOME": str(root)}, None, ask=answers("purge izmir", "delete 3 folders"), interactive=True) == 3
+    assert not any(d.exists() for d in izmir_dirs)
+    assert (root / "state.db").read_bytes() == b"hermes"
+    for home in (root, root / "profiles" / "work", root / "profiles" / "home"):
+        assert (home / "plugin-data" / "other-plugin" / "keep.json").exists()
+        assert "OTHER=1" in (home / ".env").read_text()
+    assert purge.run({"HERMES_HOME": str(root)}, None, ask=answers(), interactive=True) == 0  # nothing left to purge
+    assert "nothing to purge" in capsys.readouterr().out
+
+
+def test_purge_verifies_the_folders_are_gone(tmp_path, monkeypatch):
+    """A folder that is still there after deleting (or fails to delete) is reported, not counted as purged."""
+    purge = _load_purge()
+    root = _purge_home(tmp_path)
+    kept = root / "profiles" / "work" / "plugin-data" / "izmir"
+    real_rmtree = purge.shutil.rmtree
+
+    def flaky(path, *args, **kwargs):
+        """Delete every folder except the work profile's, which silently stays."""
+        if Path(path) != kept:
+            real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(purge.shutil, "rmtree", flaky)
+    answers = iter(["purge izmir", "delete 3 folders"])
+    with pytest.raises(SystemExit, match="purged 2 of 3") as err:
+        purge.run({"HERMES_HOME": str(root)}, None, ask=lambda _q: next(answers), interactive=True)
+    assert str(kept) in str(err.value) and "still there" in str(err.value)
+    assert kept.exists() and not (root / "plugin-data" / "izmir").exists()
+
+def test_purge_needs_a_real_hermes_home(tmp_path):
+    """purge finds Hermes only through HERMES_HOME, and only when it is an existing Hermes home."""
+    purge = _load_purge()
+    with pytest.raises(SystemExit, match="not set"):
+        purge.root_from_env({})
+    with pytest.raises(SystemExit, match="not set"):
+        purge.root_from_env({"HERMES_HOME": "  "})
+    with pytest.raises(SystemExit, match="not a Hermes home folder"):
+        purge.root_from_env({"HERMES_HOME": str(tmp_path / "missing")})
+    (tmp_path / "plain").mkdir()
+    with pytest.raises(SystemExit, match="does not look like a Hermes home"):
+        purge.root_from_env({"HERMES_HOME": str(tmp_path / "plain")})
+    root = _purge_home(tmp_path)
+    assert purge.root_from_env({"HERMES_HOME": str(root)}) == root
+    assert purge.root_from_env({"HERMES_HOME": str(root / "profiles" / "work")}) == root
+
+
+def test_purge_command_is_wired(env, capsys):
+    """`hermes izmir purge --dry-run` runs through the CLI and changes nothing."""
+    registry, manager, tmp_path = env
+    _cli(manager, izmir_cmd="pair")  # creates the shared data folder
+    capsys.readouterr()
+    _cli(manager, izmir_cmd="purge", dry_run=True)
+    out = capsys.readouterr().out
+    assert "Dry run: nothing was deleted." in out and "plugin-data/izmir" in out
+    assert (tmp_path / "home" / "plugin-data" / "izmir").is_dir()
+
+
 def test_crypto_vectors():
     """The shared test vectors (tests/vectors.json, also checked by apps) still hold."""
     import vectors

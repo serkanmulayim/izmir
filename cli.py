@@ -54,6 +54,9 @@ def setup(parser: argparse.ArgumentParser) -> None:
     r = sub.add_parser("revoke", help="Revoke a paired device (also starts a new encryption key)")
     r.add_argument("device_id", help="Device id or its first characters (see the devices command)")
     sub.add_parser("rotate-keys", help="Start a new encryption key for new messages (old ones stay readable)")
+    pg = sub.add_parser("purge", help="Delete Izmir's data for every profile: paired devices, keys, chats (asks "
+                                      "twice; disable every profile first)")
+    pg.add_argument("--dry-run", action="store_true", help="Show what would be deleted, change nothing")
 
 
 def profile_values(name: str) -> dict[str, str]:
@@ -332,6 +335,12 @@ def handle(args: argparse.Namespace) -> None:
         return
     if args.izmir_cmd == "disable" and getattr(args, "profile", None):
         _disable_other(args.profile)
+        return
+    if args.izmir_cmd == "purge":
+        from . import purge
+        shared = load_shared_config()
+        purge.run(os.environ, (shared["host"], shared["port"]) if shared else None,
+                  dry_run=getattr(args, "dry_run", False))
         return
     if args.izmir_cmd in ("setup", "disable", "status"):
         from hermes_cli.gateway_setup_wizard import save_env_values
