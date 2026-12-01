@@ -994,6 +994,26 @@ def test_purge_command_is_wired(env, capsys):
     assert (tmp_path / "home" / "plugin-data" / "izmir").is_dir()
 
 
+def test_profile_choice_takes_numbers_or_names_and_skips_non_profiles(tmp_path):
+    """The setup question accepts numbers and names, rejects unknown parts; folders like .deleted are not profiles."""
+    import importlib
+    cli = sys.modules[next(m for m in sys.modules if m.endswith("izmir.cli"))] if any(
+        m.endswith("izmir.cli") for m in sys.modules) else None
+    if cli is None:
+        pytest.skip("plugin not loaded in this run")
+    names = ["default", "devchat_profile", "localhermes", "serkan_hermes"]
+    assert cli.choose_profiles("3,4", names) == {"localhermes", "serkan_hermes"}
+    assert cli.choose_profiles("localhermes, serkan_hermes", names) == {"localhermes", "serkan_hermes"}
+    assert cli.choose_profiles("1, serkan_hermes", names) == {"default", "serkan_hermes"}
+    assert cli.choose_profiles("", names) == set()
+    assert cli.choose_profiles("9", names) is None and cli.choose_profiles("nope", names) is None
+    purge = _load_purge()
+    root = _purge_home(tmp_path)
+    (root / "profiles" / ".deleted" / "plugin-data" / "izmir").mkdir(parents=True)
+    assert ".deleted" not in [name for name, _ in purge.homes(root)]
+    assert all(".deleted" not in str(path) for _, path in purge.targets(root))
+
+
 def test_crypto_vectors():
     """The shared test vectors (tests/vectors.json, also checked by apps) still hold."""
     import vectors

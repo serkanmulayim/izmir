@@ -8,6 +8,7 @@ Hermes's own data (sessions, logs, .env) and Izmir's code are never touched.
 """
 
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 FIRST_PHRASE = "purge izmir"  # typed answer to the first question
+PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")  # Hermes's rule for profile names (skips e.g. .deleted)
 HOME_MARKERS = ("config.yaml", ".env", "state.db")  # files that show a folder is a Hermes home
 
 
@@ -51,7 +53,8 @@ def homes(root: Path) -> list[tuple[str, Path]]:
     profiles = root / "profiles"
     found = [("default", root)]
     if profiles.is_dir() and not profiles.is_symlink():
-        found += [(p.name, p) for p in sorted(profiles.iterdir()) if p.is_dir() and not p.is_symlink()]
+        found += [(p.name, p) for p in sorted(profiles.iterdir())
+                  if p.is_dir() and not p.is_symlink() and PROFILE_NAME.match(p.name)]
     return found
 
 

@@ -10,6 +10,7 @@ profile; each profile keeps its own chats in its own ``plugin-data/izmir``.
 """
 
 import argparse
+import re
 import importlib.util
 import os
 import subprocess
@@ -23,6 +24,7 @@ from .store import PAIR_CODE_TTL_S, Store, devices_store, load_shared_config, pr
 DEFAULT_PORT = 8790  # same default as the adapter
 DEFAULT_HOST = "127.0.0.1"  # loopback only; a tunnel or proxy exposes it
 LOOPBACK = ("127.0.0.1", "localhost", "::1")  # addresses that stay on this machine
+PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")  # Hermes's rule for profile names (skips e.g. .deleted)
 
 
 def setup(parser: argparse.ArgumentParser) -> None:
@@ -228,7 +230,8 @@ def _enabled() -> bool:
 def _profiles() -> list[tuple[str, bool]]:
     """Every profile of this Hermes ("default" first) and whether Izmir is enabled in it (its .env)."""
     root = _root_home()
-    homes = [("default", root)] + [(p.name, p) for p in sorted((root / "profiles").glob("*")) if p.is_dir()]
+    homes = [("default", root)] + [(p.name, p) for p in sorted((root / "profiles").glob("*"))
+                                   if p.is_dir() and PROFILE_NAME.match(p.name)]
     out = []
     for name, home in homes:
         try:
@@ -238,6 +241,21 @@ def _profiles() -> list[tuple[str, bool]]:
         flag = next((l.split("=", 1)[1].strip().strip('"').lower() for l in lines if l.startswith("IZMIR_ENABLED=")), "")
         out.append((name, flag in ("1", "true", "yes")))
     return out
+
+
+def choose_profiles(answer: str, names: list[str]) -> "Optional[set[str]]":
+    """The profiles picked by an answer of numbers and/or names (comma-separated); None if any part is unknown."""
+    chosen = set()
+    for part in (p.strip() for p in answer.split(",")):
+        if not part:
+            continue
+        if part.isdigit() and 1 <= int(part) <= len(names):
+            chosen.add(names[int(part) - 1])
+        elif part in names:
+            chosen.add(part)
+        else:
+            return None
+    return chosen
 
 
 def with_port(address: str, port: int) -> str:
@@ -296,11 +314,12 @@ def interactive_setup_all() -> None:
     for i, (name, on) in enumerate(profiles, 1):
         print(f"  {i}) {name}{'  (served)' if on else ''}")
     current = ",".join(str(i) for i, (_, on) in enumerate(profiles, 1) if on)
-    answer = _prompt("Profiles to serve in the app (numbers, comma-separated)", current)
-    try:
-        chosen = {profiles[int(x) - 1][0] for x in answer.replace(" ", "").split(",") if x}
-    except (ValueError, IndexError):
-        raise SystemExit("izmir: answer with the numbers from the list, e.g. 1,3")
+    while True:
+        chosen = choose_profiles(_prompt("Profiles to serve in the app (numbers or names, comma-separated)", current),
+                                 [name for name, _ in profiles])
+        if chosen is not None:
+            break
+        print("  Answer with numbers or names from the list, e.g. 1,3 or default,work.")
     for name, on in profiles:
         if name in chosen and not on:
             label = _prompt(f"Name of '{name}' in the app", name if name != "default" else "Hermes")
