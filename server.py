@@ -43,6 +43,7 @@ MAX_FILE_BYTES = 25 * 1024 * 1024  # largest file an app may upload (plain size)
 # Largest encrypted upload: the plain limit plus IV and tag of every 64 KB chunk.
 MAX_BLOB_BYTES = MAX_FILE_BYTES + (MAX_FILE_BYTES // crypto.CHUNK_BYTES + 1) * (crypto.IV_BYTES + crypto.TAG_BYTES)
 MAX_TEXT_CHARS = 100_000  # longest message an app may send
+PAGE_DEFAULT, PAGE_MAX = 50, 200  # items per page for conversation and message lists
 MAX_WAIT_S = 600  # longest sync long-poll (apps in the background wait minutes, answered at once on news)
 TYPING_TTL_S = 8.0  # a typing signal is shown this long unless renewed
 PAIR_LIMIT = (10, 60.0)  # at most 10 pairing attempts per 60 s, from anywhere
@@ -107,6 +108,26 @@ class ProfileApi:
         return {"id": self.profile, "name": self.name}
 
     # -- handlers (called by the hub after authentication) ---------------------------------
+
+    async def list_conversations(self, request: web.Request) -> web.Response:
+        """Conversations by last activity, newest first, a page at a time: {conversations, more}."""
+        page = _page_query(request)
+        if isinstance(page, web.Response):
+            return page
+        conversations, more = self.store.conversations_page(*page)
+        return web.json_response({"conversations": conversations, "more": more})
+
+    async def list_messages(self, request: web.Request) -> web.Response:
+        """One conversation's messages, newest first, a page at a time: {messages, more}."""
+        page = _page_query(request)
+        if isinstance(page, web.Response):
+            return page
+        conversation_id = request.match_info["item_id"]
+        found = self.store.messages_page(conversation_id, *page) if ID_RE.match(conversation_id) else None
+        if found is None:
+            return _error(404, "not_found", "No such conversation.")
+        messages, more = found
+        return web.json_response({"messages": messages, "more": more})
 
     async def commands(self, request: web.Request) -> web.Response:
         """The profile's slash commands, for the app's suggestions."""
@@ -503,6 +524,14 @@ async def _json(request: web.Request) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise web.HTTPBadRequest(reason="Body must be a JSON object.")
     return body
+
+
+def _page_query(request: web.Request) -> "tuple[str, int] | web.Response":
+    """(before, limit) from ?before=<id>&limit=<1-200> (default 50), or a 400 answer."""
+    before, limit = request.query.get("before", ""), request.query.get("limit", str(PAGE_DEFAULT))
+    if (before and not ID_RE.match(before)) or not limit.isdigit() or not 1 <= int(limit) <= PAGE_MAX:
+        return _error(400, "bad_query", f"before must be an id; limit 1-{PAGE_MAX}.")
+    return before, int(limit)
 
 
 async def _run(handler, request: web.Request) -> web.Response:

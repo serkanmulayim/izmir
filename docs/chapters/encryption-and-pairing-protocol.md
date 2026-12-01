@@ -210,8 +210,8 @@ sequenceDiagram
 
 - Any number of apps can be paired with one Izmir. Each pairs with its own QR and gets its own `device_id`,
   agreement key and signing key.
-- All paired apps receive the same KEKs, so each can read every conversation; a newly paired app gets the whole
-  history through sync.
+- All paired apps receive the same KEKs, so each can read every conversation; a newly paired app can fetch any
+  of the history ([starting on a new device](api.md#4-sync)).
 - One pairing covers every profile Izmir serves.
 - `hermes izmir devices` lists them; `hermes izmir revoke <id>` locks one out at once and starts a key rotation.
 

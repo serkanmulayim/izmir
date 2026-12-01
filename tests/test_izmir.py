@@ -758,6 +758,53 @@ def test_old_devices_are_retired(tmp_path, env):
     store.close()
 
 
+def test_conversation_and_message_pages(env, monkeypatch, capsys):
+    """Conversations by last activity and a chat's messages newest first, a page at a time (keyset paging)."""
+    registry, manager, tmp_path = env
+    adapter = _adapter(registry, monkeypatch, [])
+    text = _pair_code(manager, capsys)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+                older, newer = uuid.uuid4().hex, uuid.uuid4().hex
+                ids = [uuid.uuid4().hex for _ in range(5)]
+                for i, mid in enumerate(ids):
+                    assert (await app.send("default", older, f"m{i}", mid=mid)).status_code == 200
+                await asyncio.sleep(0.01)
+                assert (await app.send("default", newer, "hello")).status_code == 200
+
+                # Conversations: most recent activity first, one per page.
+                first = (await http.get("/v1/p/default/conversations", params={"limit": 1})).json()
+                assert [c["id"] for c in first["conversations"]] == [newer] and first["more"] is True
+                second = (await http.get("/v1/p/default/conversations", params={"limit": 1, "before": newer})).json()
+                assert [c["id"] for c in second["conversations"]] == [older] and second["more"] is False
+                assert app.open_conversation(second["conversations"][0])["title"]  # titles stay sealed on the wire
+
+                # Messages: newest first, pages continue from the oldest id the app has.
+                pages, before = [], ""
+                while True:
+                    params = {"limit": 2, **({"before": before} if before else {})}
+                    page = (await http.get(f"/v1/p/default/conversations/{older}/messages", params=params)).json()
+                    pages.append([m["id"] for m in page["messages"]])
+                    if not page["more"]:
+                        break
+                    before = page["messages"][-1]["id"]
+                assert pages == [ids[4:2:-1], ids[2:0:-1], ids[0:1]]
+                assert app.open_message(page["messages"][0])["body"]["text"] == "m0"
+
+                # Refusals: unknown chat, bad limit, bad cursor.
+                assert (await http.get(f"/v1/p/default/conversations/{uuid.uuid4().hex}/messages")).status_code == 404
+                assert (await http.get("/v1/p/default/conversations", params={"limit": 0})).status_code == 400
+                assert (await http.get("/v1/p/default/conversations", params={"before": "x"})).status_code == 400
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
 def test_openapi_spec_is_current_and_bound():
     """docs/openapi.json is generated from openapi.py, and every route's handler exists in the server."""
     import importlib.util
@@ -801,6 +848,8 @@ def test_responses_match_the_openapi_schemas(env, monkeypatch, capsys):
                 check("ConversationResponse", (await app.rename("default", conv, "Renamed")).json())
                 r, _, _ = await app.upload("default", conv, b"bytes")
                 check("FileResponse", r.json())
+                check("ConversationPage", (await http.get("/v1/p/default/conversations")).json())
+                check("MessagePage", (await http.get(f"/v1/p/default/conversations/{conv}/messages")).json())
                 check("Deleted", (await http.delete(f"/v1/p/default/conversations/{conv}")).json())
                 check("Error", (await http.get("/v1/p/default/commands", headers={"X-Izmir-Protocol": "0"})).json())
         finally:

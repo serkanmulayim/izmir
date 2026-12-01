@@ -347,6 +347,36 @@ class Store:
         row = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
         return _message_out(row) if row else None
 
+    def conversations_page(self, before: str = "", limit: int = 50) -> tuple[list[dict[str, Any]], bool]:
+        """Conversations by last activity, newest first: (page, more). ``before`` = the last id of the previous
+        page; an unknown ``before`` gives the first page. Ordered by (updated, id), so a page is stable."""
+        anchor = self._db.execute("SELECT updated, id FROM conversations WHERE id = ?", (before,)).fetchone() \
+            if before else None
+        if anchor is None:
+            rows = self._db.execute("SELECT * FROM conversations ORDER BY updated DESC, id DESC LIMIT ?",
+                                    (limit + 1,)).fetchall()
+        else:
+            rows = self._db.execute("SELECT * FROM conversations WHERE updated < ? OR (updated = ? AND id < ?) "
+                                    "ORDER BY updated DESC, id DESC LIMIT ?",
+                                    (anchor["updated"], anchor["updated"], anchor["id"], limit + 1)).fetchall()
+        return [self._conversation_out(r) for r in rows[:limit]], len(rows) > limit
+
+    def messages_page(self, conversation_id: str, before: str = "",
+                      limit: int = 50) -> Optional[tuple[list[dict[str, Any]], bool]]:
+        """One conversation's messages, newest first, in the order Izmir stored them: (page, more), or None
+        when the conversation does not exist. ``before`` = the oldest message id the app already has."""
+        if self._db.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone() is None:
+            return None
+        start = self._db.execute("SELECT rowid FROM messages WHERE id = ? AND conversation_id = ?",
+                                 (before, conversation_id)).fetchone() if before else None
+        if before and start is None:
+            return [], False  # the app's anchor is unknown here (deleted or another chat): nothing older
+        query, args = "SELECT * FROM messages WHERE conversation_id = ?", [conversation_id]
+        if start is not None:
+            query, args = query + " AND rowid < ?", args + [start["rowid"]]
+        rows = self._db.execute(query + " ORDER BY rowid DESC LIMIT ?", (*args, limit + 1)).fetchall()
+        return [_message_out(r) for r in rows[:limit]], len(rows) > limit
+
     def message(self, message_id: str) -> Optional[dict[str, Any]]:
         """One message with its body decrypted, or None."""
         wire = self.message_wire(message_id)

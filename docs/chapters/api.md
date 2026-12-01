@@ -37,6 +37,8 @@
 | `GET /v1/keys` | yes | – | `{current, epk, keys:[{id, key}]}` ([key delivery](encryption-and-pairing-protocol.md#5-key-delivery)) |
 | `GET /v1/profiles` | yes | – | `{profiles:[{id, name}]}` |
 | `GET /v1/p/{p}/commands` | yes | – | `{commands:[{name, description, args}]}` |
+| `GET /v1/p/{p}/conversations` | yes | `?before=<id>&limit=<1-200>` | `{conversations, more}`: by last activity, newest first |
+| `GET /v1/p/{p}/conversations/{id}/messages` | yes | `?before=<message id>&limit=<1-200>` | `{messages, more}`: newest first |
 | `PATCH /v1/p/{p}/conversations/{id}` | yes | `{title:<envelope>}` | `{conversation}` |
 | `DELETE /v1/p/{p}/conversations/{id}` | yes | – | `{hermes_session: deleted\|pending}`; also deletes Hermes's sessions of that chat |
 | `POST /v1/p/{p}/messages` | yes | `{id, conversation_id, type: text\|file, enc:<envelope>}` | `{message}` |
@@ -45,7 +47,11 @@
 | `GET /v1/p/{p}/files/{id}` | yes | – | the encrypted file |
 | `POST /v1/p/{p}/cards/{message_id}/answer` | yes | `{value}` | `{message}` (the card, now closed) |
 
-`POST …/messages` is idempotent on `id`. Conversations and their titles arrive through sync.
+`POST …/messages` is idempotent on `id`.
+
+**Pages.** The two lists are paged by position, not by number: `before` is the last id of the previous page (for
+messages, the oldest message the app has), `limit` defaults to 50, and `more: true` means older items exist.
+Messages come in the order Izmir stored them, so pages stay stable while new messages arrive.
 
 ## 3. Messages
 
@@ -109,9 +115,14 @@ waiting up to `wait` seconds when there are none.
 | `conversation` | `{id, title:<envelope>, created, updated}` |
 | `conversation_deleted` | `{id}` |
 
-`more: true`: call again with `wait=0`. `cursor=-1` returns no events, only the latest cursor (for a client
-that wants news from now on). `typing` lists conversations where Hermes is typing. Unknown kinds are ignored.
-`cursor=0` replays the whole history, so a new phone gets every chat.
+`more: true`: call again with `wait=0`. `cursor=-1` returns no events, only the latest cursor. `typing` lists
+conversations where Hermes is typing. Unknown kinds are ignored. `cursor=0` replays the whole history.
+
+**Starting on a new device**, without replaying everything:
+1. `GET …/sync?cursor=-1`: the latest cursor, to follow news from now on.
+2. `GET …/conversations`: the chats, newest first (more pages as needed).
+3. `GET …/conversations/{id}/messages`: the latest page of each chat; older pages when the user scrolls up.
+4. `GET …/sync?cursor=<latest>&wait=…`: new events from then on.
 
 ## 5. Statuses
 

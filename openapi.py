@@ -30,6 +30,11 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/v1/keys", "keys", True, "Every KEK, locked to this device's agreement key", None, "Keys"),
     Route("GET", "/v1/p/{profile}/commands", "commands", True, "The profile's slash commands", None, "Commands",
           (404,)),
+    Route("GET", "/v1/p/{profile}/conversations", "list_conversations", True,
+          "Conversations by last activity, newest first, a page at a time", None, "ConversationPage", (400, 404)),
+    Route("GET", "/v1/p/{profile}/conversations/{item_id}/messages", "list_messages", True,
+          "A conversation's messages, newest first, a page at a time (older ones while scrolling up)", None,
+          "MessagePage", (400, 404)),
     Route("DELETE", "/v1/p/{profile}/conversations/{item_id}", "delete_conversation", True,
           "Delete a conversation (and Hermes's sessions of it)", None, "Deleted", (404,)),
     Route("PATCH", "/v1/p/{profile}/conversations/{item_id}", "rename_conversation", True,
@@ -89,6 +94,10 @@ SCHEMAS: dict[str, Any] = {
                          "enc": _ref("Envelope")}),
     "Conversation": _obj({"id": _STR, "title": _ref("Envelope"), "created": _NUM, "updated": _NUM}),
     "ConversationResponse": _obj({"conversation": _ref("Conversation")}),
+    "ConversationPage": _obj({"conversations": {"type": "array", "items": _ref("Conversation")},
+                              "more": {"type": "boolean", "description": "older pages exist"}}),
+    "MessagePage": _obj({"messages": {"type": "array", "items": _ref("Message")},
+                         "more": {"type": "boolean", "description": "older messages exist"}}),
     "RenameRequest": _obj({"title": _ref("Envelope")}),
     "Deleted": _obj({"hermes_session": {"enum": ["deleted", "pending"]}}),
     "Event": _obj({"seq": {"type": "integer"},
@@ -122,6 +131,10 @@ _PARAMS: dict[str, Any] = {
     "wait": {"name": "wait", "in": "query", "schema": {"type": "integer", "minimum": 0, "maximum": 600},
              "description": "seconds to wait for news (long-poll)"},
     "conversation_id": {"name": "conversation_id", "in": "query", "required": True, "schema": _STR},
+    "before": {"name": "before", "in": "query", "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$"},
+               "description": "the last id of the previous page (the oldest item the app has); empty = newest"},
+    "limit": {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200,
+                                                         "default": 50}},
     "id": {"name": "id", "in": "query", "required": True, "schema": _STR, "description": "the file id"},
 }
 
@@ -146,6 +159,8 @@ def _operation(route: Route) -> dict[str, Any]:
             params.append({"$ref": f"#/components/parameters/{name}"})
     if route.handler == "sync":
         params += [{"$ref": "#/components/parameters/cursor"}, {"$ref": "#/components/parameters/wait"}]
+    if route.handler in ("list_conversations", "list_messages"):
+        params += [{"$ref": "#/components/parameters/before"}, {"$ref": "#/components/parameters/limit"}]
     if route.handler == "upload":
         params += [{"$ref": "#/components/parameters/conversation_id"}, {"$ref": "#/components/parameters/id"}]
     ok: dict[str, Any] = {"description": "OK", "content": _content(route.response)}
