@@ -1014,6 +1014,37 @@ def test_profile_choice_takes_numbers_or_names_and_skips_non_profiles(tmp_path):
     assert all(".deleted" not in str(path) for _, path in purge.targets(root))
 
 
+def test_each_database_has_only_its_own_tables(tmp_path, env):
+    """deployment.db holds device tables, chats.db chat tables; tables of the other kind are dropped only if empty."""
+    import sqlite3
+    store_mod = sys.modules[next(m for m in sys.modules if m.endswith("izmir.store"))]
+    tables = lambda db: {r[0] for r in sqlite3.connect(db).execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                                                    "AND name NOT LIKE 'sqlite_%'")}
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    deployment = store_mod.Store(shared / "deployment.db", deployment=True)
+    (tmp_path / "profile").mkdir()
+    chats = store_mod.Store(tmp_path / "profile" / "chats.db", keyring=deployment.keyring)
+    assert tables(shared / "deployment.db") == {"devices", "nonces", "pair_codes", "keks"}
+    assert tables(tmp_path / "profile" / "chats.db") == {"conversations", "messages", "files", "deleted",
+                                                        "hermes_delete_pending", "events"}
+    assert not (shared / "blobs").exists() and (tmp_path / "profile" / "blobs").is_dir()
+    deployment.close()
+    chats.close()
+
+    # An older database with every table: the empty foreign ones go, one holding rows stays.
+    old = tmp_path / "old"
+    old.mkdir()
+    db = sqlite3.connect(old / "chats.db")
+    db.executescript(store_mod._DEPLOYMENT_SCHEMA + store_mod._CHATS_SCHEMA)
+    db.execute("INSERT INTO pair_codes VALUES ('h', 1.0, 0)")
+    db.commit()
+    db.close()
+    store_mod.Store(old / "chats.db", keyring=None).close()
+    assert {"pair_codes", "conversations"} <= tables(old / "chats.db")
+    assert not {"devices", "nonces"} & tables(old / "chats.db")
+
+
 def test_crypto_vectors():
     """The shared test vectors (tests/vectors.json, also checked by apps) still hold."""
     import vectors

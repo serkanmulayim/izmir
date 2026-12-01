@@ -23,7 +23,8 @@ PAIR_CODE_MAX_ATTEMPTS = 5  # wrong guesses allowed per code before it is burned
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"  # no 0/O, 1/I/L, U: easy to read and type
 TITLE_LEN = 60  # conversation title = first characters of its first message
 
-_SCHEMA = """
+# deployment.db: what the whole Hermes shares (the KEKs table is created by crypto.Keyring).
+_DEPLOYMENT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL, last_seen REAL,
     revoked INTEGER NOT NULL DEFAULT 0, agree_public BLOB, sign_public BLOB);
@@ -31,6 +32,11 @@ CREATE TABLE IF NOT EXISTS nonces (
     nonce TEXT PRIMARY KEY, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS pair_codes (
     code_hash TEXT PRIMARY KEY, expires REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+"""
+_DEPLOYMENT_TABLES = ("devices", "nonces", "pair_codes", "keks")  # tables that belong only in deployment.db
+
+# chats.db: one profile's conversations, messages, files and sync log.
+_CHATS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
@@ -45,6 +51,7 @@ CREATE TABLE IF NOT EXISTS hermes_delete_pending (
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL);
 """
+_CHATS_TABLES = ("conversations", "messages", "files", "deleted", "hermes_delete_pending", "events")  # chats.db only
 
 
 def sha256_hex(value: str) -> str:
@@ -123,16 +130,18 @@ class Store:
 
     def __init__(self, path: Path, keyring: Optional["crypto.Keyring"] = None, deployment: bool = False) -> None:
         self.path = path  # database file
-        self.files_dir = path.parent / "blobs"  # encrypted attachments
-        self.files_dir.mkdir(parents=True, exist_ok=True)
+        self.files_dir = path.parent / "blobs"  # encrypted attachments (profile databases only)
+        if not deployment:
+            self.files_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()  # one writer at a time inside this process
         self._nonces_swept = 0.0  # when expired request nonces were last deleted
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)  # autocommit
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA busy_timeout=5000")
-        retired = self._retire_old_devices()
-        self._db.executescript(_SCHEMA)
+        retired = self._retire_old_devices() if deployment else 0
+        self._db.executescript(_DEPLOYMENT_SCHEMA if deployment else _CHATS_SCHEMA)
+        self._drop_empty(_CHATS_TABLES if deployment else _DEPLOYMENT_TABLES)
         path.chmod(0o600)
         # The deployment database owns the keys; a profile database borrows them.
         self.keyring = crypto.Keyring(path.parent, self._db, self._lock) if deployment else keyring
@@ -142,6 +151,13 @@ class Store:
     def close(self) -> None:
         """Close the database."""
         self._db.close()
+
+    def _drop_empty(self, tables: tuple[str, ...]) -> None:
+        """Drop tables that belong to the other kind of database, but only when they are empty (never loses data)."""
+        existing = {r["name"] for r in self._db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        for table in tables:
+            if table in existing and self._db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0:
+                self._db.execute(f"DROP TABLE {table}")
 
     def _retire_old_devices(self) -> int:
         """Rebuild a devices table from before hardware-held device keys; its devices are kept as revoked (they
