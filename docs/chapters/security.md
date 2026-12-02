@@ -5,6 +5,7 @@
 - [1. Why end-to-end encryption](#1-why-end-to-end-encryption)
 - [2. What is protected](#2-what-is-protected)
 - [3. Keys](#3-keys)
+- [4. Out of scope](#4-out-of-scope)
 
 ## 1. Why end-to-end encryption
 
@@ -65,5 +66,13 @@ cache and logs, so data at rest on the Hermes machine is protected only as well 
 | DEK / file key | Inside each envelope / message | Encrypts one message, title or file |
 
 `izmir rotate-keys` starts a new KEK for new messages; apps fetch it by themselves ([key rotation](encryption-and-pairing-protocol.md#7-key-rotation)). Terms: [keys](encryption-and-pairing-protocol.md#2-keys).
+
+## 4. Out of scope
+
+The models Hermes uses: the language model and any speech-to-text or text-to-speech model. A malicious or
+compromised model (bad weights, a supply-chain attack on a model or its packages, or a provider that is not
+trustworthy) sees the plain content Hermes gives it and can shape Hermes's answers and tool calls. Izmir protects
+the content between your app and Hermes; what a model reads and does is decided by Hermes and its configuration
+(which models and providers it uses, and command approvals, which Izmir shows as cards).
 
 [← Docs index](../index.md)
