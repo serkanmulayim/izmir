@@ -117,10 +117,11 @@ waiting up to `wait` seconds when there are none.
 
 `more: true`: call again with `wait=0`. `cursor=-1` returns no events, only the latest cursor. `typing` lists
 conversations where Hermes is typing. Unknown kinds are ignored. `cursor=0` replays the whole history. Behind an
-HTTPS proxy that limits request time ([proxy route](setup.md#2-routes); Cloudflare: about
+HTTPS proxy that limits request time ([proxy route](setup.md#2-setup); Cloudflare: about
 120 s), keep `wait` below the limit, e.g. 90.
 
 **Starting on a new device**, without replaying everything:
+
 1. `GET …/sync?cursor=-1`: the latest cursor, to follow news from now on.
 2. `GET …/conversations`: the chats, newest first (more pages as needed).
 3. `GET …/conversations/{id}/messages`: the latest page of each chat; older pages when the user scrolls up.

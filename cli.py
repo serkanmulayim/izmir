@@ -280,6 +280,16 @@ def choose_profiles(answer: str, names: list[str]) -> "Optional[set[str]]":
     return chosen
 
 
+def in_container() -> bool:
+    """True inside a Docker or Podman container (their marker files)."""
+    return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+
+
+CONTAINER_HINT = ("Hermes runs in a container. With the host network (Hermes's docker-compose.yml), choose as on the "
+                  "host itself. With published ports (-p), choose 2: Izmir must accept connections on the "
+                  "container's network, and the -p address decides who reaches it (see the setup docs).")
+
+
 def lan_ip() -> str:
     """This machine's address on its default network (e.g. 192.168.1.20), or "" when it has none."""
     try:
@@ -312,28 +322,27 @@ def this_machine(host: str) -> "Optional[list[str]]":
 def address_warning(route: str, address: str) -> Optional[str]:
     """A warning when the phone's address does not fit the chosen route, or None (also when it can't be told)."""
     host = address.rsplit(":", 1)[0].strip("[]")
-    if not host or route == "3":
+    if not host or route == "3" or in_container():  # a container can't tell the host's addresses
         return None
     mine = this_machine(host)
     if mine is None:
         return None
-    if route == "1" and not mine:
+    if route == "2" and not mine:
         return (f"{host} is not this machine's address. Keep it if your router forwards that address's port here;"
-                " if another computer forwards to this one (a tunnel), choose 2.")
-    if route == "2" and any(not ip.startswith("127.") and ipaddress.ip_address(ip) not in TAILNET for ip in mine):
-        return (f"{host} is this machine's own address, but with 2 Izmir accepts connections from this machine "
-                "only, so phones can't reach it there. For phones on this network, choose 1.")
+                " if another computer forwards to this one (a tunnel), choose 1.")
+    if route == "1" and any(not ip.startswith("127.") and ipaddress.ip_address(ip) not in TAILNET for ip in mine):
+        return (f"{host} is this machine's own address, but with 1 Izmir accepts connections from this machine "
+                "only, so phones can't reach it there. For phones on this network, choose 2.")
     return None
 
 
 def print_route_help(route: str, shared: dict) -> None:
     """What else is needed for the chosen route, with this setup's values."""
     port = shared["port"]
-    if route == "1":
+    if route == "2":
         print(f"Izmir accepts connections on all of this machine's networks (Ethernet, Wi-Fi, VPN) at port {port}.")
-        print("With Tailscale, phones on your tailnet use this machine's Tailscale name; don't also run")
-        print("`tailscale serve` for this port.")
-    elif route == "2":
+        print("For Tailscale, choose 1 with `tailscale serve`; don't also run `tailscale serve` for this port with 2.")
+    elif route == "1":
         print(f"Izmir accepts connections from this machine only (127.0.0.1:{port}). Start one forwarder:")
         print(f"  SSH tunnel, on a computer the phone can reach: ssh -N -g -L {port}:127.0.0.1:{port} "
               "<user>@<this machine>")
@@ -344,12 +353,12 @@ def print_route_help(route: str, shared: dict) -> None:
 
 
 def route_of(shared: Optional[dict]) -> str:
-    """The setup route of saved settings: 1 direct, 2 through a forwarder, 3 HTTPS proxy (1 when none saved)."""
+    """The setup route of saved settings: 1 through a forwarder, 2 direct, 3 HTTPS proxy (1 when none saved)."""
     if shared is None:
         return "1"
     if shared["tls_proxy"]:
         return "3"
-    return "2" if shared["host"] in LOOPBACK else "1"
+    return "1" if shared["host"] in LOOPBACK else "2"
 
 
 def https_check_line(shared: dict) -> str:
@@ -414,33 +423,37 @@ def interactive_setup_all() -> None:
     if shared:
         print(f"Izmir listens on {shared['host']}:{shared['port']} (change the port with --port).\n")
     print("How will your phone reach this Hermes?")
-    print("  1) Directly, at this machine's LAN IP or its Tailscale name")
-    print(f"     Izmir accepts connections on all of this machine's networks at port {port}. The usual choice when")
-    print("     Hermes runs on a computer at home, such as a Mac mini.")
-    print("  2) Through a forwarder: an SSH tunnel from another computer, or `tailscale serve` on this machine")
-    print("     Izmir accepts connections from this machine only; the forwarder brings the phone's traffic here.")
-    print("     For Hermes in a VM or on a server, or to allow your tailnet only (not the LAN).")
+    print("  1) Through a forwarder, which passes the phone's traffic to Izmir here:")
+    print("     - `tailscale serve` on this machine (only your tailnet reaches Izmir, not the LAN), or")
+    print("     - an SSH tunnel on another computer (Hermes in a VM: the tunnel runs on the VM's host).")
+    print("     Izmir accepts connections from this machine only.")
+    print("  2) Directly: the phone dials this machine's LAN IP")
+    print(f"     Izmir accepts connections on all of this machine's networks at port {port}. Also for Hermes in a VM")
+    print("     or a container whose port the host forwards (Docker -p): the phone then dials the host.")
     print("  3) Through Cloudflare Tunnel or another HTTPS proxy, at a public host name")
     print("     Izmir accepts connections from this machine only; the proxy forwards to it.")
+    print("  Examples for each case, Docker included: the Izmir setup docs.")
+    if in_container():
+        print(CONTAINER_HINT)
     print("How apps trust the server:")
     print(f"  1, 2: {PINNED}")
     print(f"  3:    {PUBLIC}")
     while (route := _prompt("Choose 1, 2 or 3", current)) not in ("1", "2", "3"):
         print("  Answer 1, 2 or 3.")
-    host = "0.0.0.0" if route == "1" else DEFAULT_HOST
+    host = "0.0.0.0" if route == "2" else DEFAULT_HOST
     if shared and route != current and "3" in (route, current):
         print("  Switching to or from the proxy route: apps paired before must pair again.")
     print("\nThe address your phone dials, as host:port. It goes into the pairing QR; leave empty to type it in the app.")
-    if route == "1":
-        print(f"  This machine's LAN IP (e.g. 192.168.1.20:{port}) or its Tailscale name (e.g. my-mac-mini:{port}).")
+    if route == "2":
+        print(f"  This machine's LAN IP (e.g. 192.168.1.20:{port}); for a forwarded VM or container port, the host's.")
         print(f"  For the internet: its public IP or host name, with port {port} forwarded to it by your router.")
-    elif route == "2":
+    elif route == "1":
         print(f"  SSH tunnel: the IP of the computer running it and the tunnel's port (e.g. 192.168.1.30:{port}).")
         print(f"  tailscale serve: this machine's Tailscale name (e.g. my-hermes:{port}).")
     else:
         print("  The proxy's public host name; the port is 443 unless the proxy uses another (e.g. izmir.example.com).")
     saved = (shared or {}).get("app_address", "")
-    suggested = saved if saved and route == current else (f"{lan_ip()}:{port}" if route == "1" and lan_ip() else "")
+    suggested = saved if saved and route == current else (f"{lan_ip()}:{port}" if route == "2" and lan_ip() else "")
     while True:
         app_address = with_port(_prompt("Address for your phone (host:port)", suggested), 443 if route == "3" else port)
         warning = address_warning(route, app_address)

@@ -15,7 +15,7 @@
 
 - Every request travels over HTTPS. Izmir's certificate is self-signed; apps trust exactly the one whose SHA-256
   is in the pairing QR (pinning), with no certificate authority or host name check. On the
-  [HTTPS proxy route](setup.md#2-routes), flagged in the QR, HTTPS ends at the proxy and apps
+  [HTTPS proxy route](setup.md#2-setup), flagged in the QR, HTTPS ends at the proxy and apps
   check its certificate against public certificate authorities and the host name instead.
 - Inside HTTPS, message bodies, conversation titles and files are encrypted a second time, end to end, between
   the app and Izmir ([section 3](#3-encryption)).

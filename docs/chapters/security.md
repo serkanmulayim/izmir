@@ -11,16 +11,16 @@
 Every request travels over HTTPS, and the content inside it is encrypted a second time, end to end, between the
 app and Izmir.
 
+- **Attacks are very cheap, and getting cheaper.** AI tools make it faster to find and exploit weaknesses in
+  networks, proxies and TLS setups. A second, independent layer means one broken link is not enough to read your
+  conversations.
 - **HTTPS can end before Izmir.** Services that put Hermes on the internet, such as Cloudflare Tunnel or other
-  reverse proxies ([HTTPS proxy route](setup.md#2-routes)), terminate TLS on their own
-  servers and read the traffic there. With end-to-end encryption,
-  what they see is ciphertext: messages, chat names and files stay readable only to your app and your Izmir,
-  whichever route connects them.
+  reverse proxies ([HTTPS proxy route](setup.md#2-setup)), terminate TLS on their own servers and read
+  the traffic there. With end-to-end encryption, what they see is ciphertext: messages, chat names and files stay
+  readable only to your app and your Izmir, whichever route connects them.
 - **HTTP middleware can log what passes through.** Proxies, load balancers and debugging tools in front of a
   service often write request and response bodies to their logs in plain text. With end-to-end encryption,
   those logs hold only ciphertext.
-- **Attacks are getting cheaper.** AI tools make it faster to find and exploit weaknesses in networks, proxies
-  and TLS setups. A second, independent layer means one broken link is not enough to read your conversations.
 
 **On the device.** Content reaches an app already encrypted. An app can keep it exactly as received and open it
 only for display, so its local copy is encrypted at rest without extra work, with the keys protected by the
