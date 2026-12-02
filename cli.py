@@ -2,7 +2,7 @@
 
 Settings live in two places: deployment-wide (listen address and port, the address apps use) in
 ``<main HERMES_HOME>/plugin-data/izmir/config.json``, shared by every profile; and per profile only whether
-Izmir is enabled and the name shown in the app (the profile's ``.env``).
+Izmir is enabled, the name shown in the app and the home chat (the profile's ``.env``).
 
 Izmir is installed once, in the main profile. ``setup <profile>`` links that one copy into another
 profile (``<profile>/plugins/izmir`` → the main copy), so one ``hermes plugins update izmir`` updates every
@@ -20,12 +20,13 @@ import os
 import socket
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
 from . import crypto, qr
-from .store import (PAIR_CODE_TTL_S, Store, deployment_dir, devices_store, load_passphrase, load_shared_config,
-                    profile_id, save_passphrase, save_shared_config)
+from .store import (DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, PAIR_CODE_TTL_S, Store, deployment_dir, devices_store,
+                    load_passphrase, load_shared_config, profile_id, save_passphrase, save_shared_config)
 
 DEFAULT_PORT = 8790  # same default as the adapter
 DEFAULT_HOST = "127.0.0.1"  # loopback only; a tunnel or proxy exposes it
@@ -69,6 +70,10 @@ def setup(parser: argparse.ArgumentParser) -> None:
                                 f"{PAIR_CODE_TTL_S // 60} minutes, single use)")
     pp = sub.add_parser("passphrase", help="Set or change the pairing passphrase (asked in the app when a phone pairs)")
     pp.add_argument("--remove", action="store_true", help="Pair without a passphrase from now on")
+    h = sub.add_parser("home", help="The home chat of this profile: cron results (deliver: izmir) and "
+                                    "`hermes send --to izmir` arrive there")
+    h.add_argument("state", nargs="?", choices=("on", "off"), help="Turn it on or off (leave out to show it)")
+    h.add_argument("--name", default=None, help=f'Its title when it is created (default "{DEFAULT_HOME_NAME}")')
     sub.add_parser("devices", help="List paired devices")
     r = sub.add_parser("revoke", help="Revoke a paired device (also starts a new encryption key)")
     r.add_argument("device_id", help="Device id or its first characters (see the devices command)")
@@ -256,6 +261,36 @@ def _enabled() -> bool:
     """Whether this profile has Izmir enabled (IZMIR_ENABLED)."""
     from hermes_cli.config import get_env_value
     return (get_env_value("IZMIR_ENABLED") or "").strip().lower() in ("1", "true", "yes")
+
+
+def home_on() -> bool:
+    """Whether this profile has a home chat (IZMIR_HOME_CHANNEL)."""
+    from hermes_cli.config import get_env_value
+    return bool((get_env_value(HOME_ENV) or "").strip())
+
+
+def set_home(state: Optional[str], name: Optional[str] = None) -> None:
+    """Turn this profile's home chat on (a new id, or the one it had) or off; ``name`` sets its title."""
+    from hermes_cli.config import get_env_value
+    from hermes_cli.gateway_setup_wizard import save_env_values
+    values = {}
+    if state == "on":
+        values[HOME_ENV] = (get_env_value(HOME_ENV) or "").strip() or uuid.uuid4().hex
+    elif state == "off":
+        values[HOME_ENV] = ""
+    if name is not None:
+        values[HOME_NAME_ENV] = " ".join(name.split())
+    if values:
+        save_env_values(**values)
+
+
+def home_line() -> str:
+    """Status of this profile's home chat, for `status` and `home`."""
+    if not home_on():
+        return f"off (turn on: {_cmd()} home on)"
+    from hermes_cli.config import get_env_value
+    name = (get_env_value(HOME_NAME_ENV) or "").strip() or DEFAULT_HOME_NAME
+    return f'on, "{name}": cron `deliver: izmir` and `hermes send --to izmir "…"` arrive there'
 
 
 def _profiles() -> list[tuple[str, bool]]:
@@ -513,6 +548,18 @@ def interactive_setup_all() -> None:
             else:
                 _disable_other(name)
             print(f"  ✓ {name} is no longer served.")
+    served = [name for name, _ in profiles if name in chosen]
+    if served:
+        print(f'\nHome chat ("{DEFAULT_HOME_NAME}"): cron results (`deliver: izmir`) and `hermes send --to izmir` '
+              "arrive there.")
+        state = "on" if _prompt("Turn it on for the served profiles? (y/n)", "y" if home_on() else "n"
+                                ).lower().startswith("y") else "off"
+        for name in served:
+            if name == profile_id():
+                set_home(state)
+            else:
+                _run_hermes(name, "izmir", "home", state)
+        print(f"  ✓ Home chat {state}.")
     print("\nDone. Restart the gateway: hermes gateway restart")
     print(f"Then pair your phone: {_cmd()} pair")
 
@@ -568,9 +615,16 @@ def handle(args: argparse.Namespace) -> None:
                 print("Apps trust:       " + (PUBLIC if shared["tls_proxy"] else PINNED))
                 print("HTTPS self-check: " + https_check_line(shared))
             print("Passphrase:       " + ("set" if load_passphrase() else f"none (add one: {_cmd()} passphrase)"))
+            print("Home chat:        " + home_line())
             print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")
             if messaging_missing():
                 print(MESSAGING_HINT)
+        return
+    if args.izmir_cmd == "home":
+        if args.state or args.name is not None:
+            set_home(args.state, args.name)
+            print("Restart the gateway to apply: hermes gateway restart")
+        print("Home chat: " + home_line())
         return
     if args.izmir_cmd == "passphrase":
         if getattr(args, "remove", False):

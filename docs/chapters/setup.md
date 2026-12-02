@@ -5,14 +5,15 @@
 - [1. Commands](#1-commands)
 - [2. Setup](#2-setup)
 - [3. Pairing](#3-pairing)
-- [4. Removing Izmir](#4-removing-izmir)
+- [4. Home chat](#4-home-chat)
+- [5. Removing Izmir](#5-removing-izmir)
 
 ## 1. Commands
 
 ```
 # install and set up: once, in the main profile
 hermes plugins install serkanmulayim/izmir     # answer y to "Enable 'izmir' now?"
-hermes izmir setup                             # route, phone's address, passphrase, profiles (section 2)
+hermes izmir setup                             # route, phone's address, passphrase, profiles, home chat (section 2)
 hermes gateway restart                         # also restarts the gateway's other platforms
 hermes izmir pair                              # QR for your app: one use, 5 minutes
 
@@ -21,11 +22,12 @@ hermes izmir status                            # shared settings, this profile o
 hermes izmir devices                           # paired phones
 hermes izmir revoke <id>                       # lock a phone out now; also starts a new encryption key
 hermes izmir passphrase [--remove]             # set, change or remove the pairing passphrase
+hermes izmir home [on|off] [--name <title>]    # the home chat for cron results and `hermes send` (section 4)
 hermes izmir rotate-keys                       # new encryption key for new messages
 hermes izmir disable <profile>                 # stop serving one profile
 hermes plugins update izmir                    # update for every profile, then: hermes gateway restart
 
-# remove (section 4)
+# remove (section 5)
 hermes izmir disable [<profile>]               # each served profile, then: hermes gateway restart
 hermes izmir purge                             # delete Izmir's data for every profile
 hermes plugins remove izmir
@@ -38,7 +40,7 @@ hermes plugins remove izmir
 ## 2. Setup
 
 `hermes izmir setup` asks for the **route**, the **address** your phone dials (it goes into the pairing QR), an
-optional **pairing passphrase**, and the **profiles** to serve. Find how your phone reaches Hermes:
+optional **pairing passphrase**, the **profiles** to serve, and the [home chat](#4-home-chat). Find how your phone reaches Hermes:
 
 | How the phone reaches Hermes | Route | Address | Also needed |
 |---|---|---|---|
@@ -71,7 +73,19 @@ One QR covers every served profile; it works once, for 5 minutes. Each phone pai
 revoked on its own. With a pairing passphrase, type it in the app too; longer is stronger (four or more random
 words). The handshake: [pairing](encryption-and-pairing-protocol.md#4-pairing).
 
-## 4. Removing Izmir
+## 4. Home chat
+
+With the home chat on (a setup question, or `hermes izmir home on`), Hermes can send to the app without a
+conversation started from it, and you can reply there:
+
+- cron jobs with `deliver: izmir` (or e.g. `telegram,izmir`);
+- `hermes send --to izmir "text"`, from scripts on the Hermes machine.
+
+They arrive in one chat per profile, "Hermes updates" (`--name` changes the title it gets when created; you can also
+rename it in the app). If you delete it, the next message creates it again. Restart the gateway after turning it on
+or off.
+
+## 5. Removing Izmir
 
 `hermes plugins remove izmir` deletes Izmir's code only; its data (paired devices, keys, chats) stays in
 `plugin-data`, so a reinstall keeps every phone paired. To remove everything:

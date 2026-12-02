@@ -372,7 +372,7 @@ def test_pairing_passphrase(env, monkeypatch, capsys):
     for answer, hidden, expect in (("y", (secret, secret), True), ("", (), True),
                                    ("c", ("another long one", "another long one"), True), ("r", (), False)):
         before = store.load_passphrase()
-        feed = iter(["1", "my-hermes:8790", answer, ""])
+        feed = iter(["1", "my-hermes:8790", answer, "", ""])  # …, profiles, home chat (kept)
         monkeypatch.setattr("builtins.input", lambda q: next(feed))
         monkeypatch.setattr(cli, "this_machine", lambda host: ["100.101.1.2"])
         typed(*hidden)
@@ -631,6 +631,77 @@ def test_deleting_a_conversation(env, monkeypatch, capsys):
             await adapter.disconnect()
 
     asyncio.run(flow())
+
+
+def test_home_chat_for_cron_and_hermes_send(env, monkeypatch, capsys):
+    """`hermes izmir home on` gives Hermes a home chat: cron in the gateway (live adapter) and `hermes send` from
+    another process (standalone sender, picked up by a waiting sync) arrive in "Hermes updates", which comes back
+    after the user deletes it."""
+    registry, manager, tmp_path = env
+    import hermes_cli.gateway_setup_wizard as wizard
+    saved: dict = {}
+    monkeypatch.setattr(wizard, "save_env_values", lambda **v: saved.update(v))
+    _cli(manager, izmir_cmd="status")
+    assert "Home chat:        off" in capsys.readouterr().out
+    _cli(manager, izmir_cmd="home", state="on", name=None)
+    home = saved["IZMIR_HOME_CHANNEL"]
+    assert len(home) == 32
+    monkeypatch.setenv("IZMIR_HOME_CHANNEL", home)  # what the profile's .env now holds
+    _cli(manager, izmir_cmd="home", state="on", name=None)
+    assert saved["IZMIR_HOME_CHANNEL"] == home  # turning it on again keeps the same chat
+    _cli(manager, izmir_cmd="status")
+    assert 'Home chat:        on, "Hermes updates"' in capsys.readouterr().out
+    # Hermes now accepts `deliver: izmir` and resolves it to the home chat.
+    from cron.scheduler_delivery import _get_home_target_chat_id, _is_known_delivery_platform
+    assert _is_known_delivery_platform("izmir") and _get_home_target_chat_id("izmir") == home
+    received: list = []
+    adapter = _adapter(registry, monkeypatch, received)
+    text = _pair_code(manager, capsys)
+    png = tmp_path / "chart.png"
+    png.write_bytes(_png())
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+                # Cron inside the gateway: the live adapter creates the home chat with its title.
+                assert (await adapter.send(home, "Daily report")).success
+                assert [(c["id"], c["title"]) for c in await app.conversations("default")] == [(home, "Hermes updates")]
+                # `hermes send --to izmir` from another process: Hermes finds no live adapter there and uses the
+                # standalone sender, which writes to the store; a waiting sync picks it up without a notify.
+                cursor = (await app.sync("default"))["cursor"]
+                started = time.monotonic()
+                waiting = asyncio.create_task(app.sync("default", cursor, wait=10))
+                await asyncio.sleep(0.2)
+                from gateway.outbound.send import send_message_tool
+                result = json.loads(await asyncio.to_thread(
+                    send_message_tool, {"action": "send", "target": "izmir", "message": "From hermes send"}))
+                assert result.get("success"), result
+                events = (await waiting)["events"]
+                assert time.monotonic() - started < 5
+                assert [e["data"]["body"]["text"] for e in events if e["kind"] == "message"] == ["From hermes send"]
+                # Files through the standalone sender too (e.g. a chart a cron job made).
+                sent = await registry.get("izmir").standalone_sender_fn(None, home, "", media_files=[(str(png), False)])
+                assert sent["success"]
+                last = [e for e in (await app.sync("default"))["events"] if e["kind"] == "message"][-1]["data"]
+                assert last["type"] == "file" and last["body"]["name"] == "chart.png"
+                # The user deletes the home chat: the next report brings it back, empty, with its title.
+                assert (await http.delete(f"/v1/p/default/conversations/{home}")).status_code == 200
+                assert (await adapter.send(home, "Next report")).success
+                assert [(c["id"], c["title"]) for c in await app.conversations("default")] == [(home, "Hermes updates")]
+                # Other deleted chats still take no messages.
+                other = uuid.uuid4().hex
+                await app.send("default", other, "hi")
+                assert (await http.delete(f"/v1/p/default/conversations/{other}")).status_code == 200
+                assert (await registry.get("izmir").standalone_sender_fn(None, other, "late"))["success"]
+                assert other not in [c["id"] for c in await app.conversations("default")]
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+    _cli(manager, izmir_cmd="home", state="off", name=None)
+    assert saved["IZMIR_HOME_CHANNEL"] == ""
 
 
 def test_profile_from_another_plugin_copy(env, monkeypatch, capsys, tmp_path):
@@ -1190,12 +1261,12 @@ def test_https_proxy_route(env, monkeypatch, capsys):
         crypto.pairing_text("h:1", "ABCD-EFGH", crypto.public_bytes(ec.generate_private_key(ec.SECP256R1())), b"\0" * 32, 0x04)
     # Interactive re-run: the route is asked again (Enter keeps 3); choosing 1 switches back and warns.
     monkeypatch.setattr(cli, "_profiles", lambda: [("default", True)])
-    answers = iter(["", "", "", ""])  # route, address, passphrase (none), profiles: all kept
+    answers = iter(["", "", "", "", ""])  # route, address, passphrase (none), profiles, home chat: all kept
     monkeypatch.setattr("builtins.input", lambda q: next(answers))
     cli.interactive_setup_all()
     assert store.load_shared_config()["tls_proxy"] is True
     monkeypatch.setattr(cli, "this_machine", lambda host: [])  # 192.168.1.30 is another computer (the tunnel)
-    answers = iter(["1", "192.168.1.30:8790", "", ""])
+    answers = iter(["1", "192.168.1.30:8790", "", "", ""])
     cli.interactive_setup_all()
     out = capsys.readouterr().out
     assert "must pair again" in out
@@ -1217,7 +1288,7 @@ def test_setup_routes(env, monkeypatch, capsys):
 
     def run(*answers):
         """Interactive setup with these answers; returns what it printed and the saved settings."""
-        feed = iter(answers[:-1] + ("",) + answers[-1:])  # Enter at the passphrase question: none
+        feed = iter(answers[:-1] + ("",) + answers[-1:] + ("",))  # Enter at passphrase (none) and home chat (kept)
         monkeypatch.setattr("builtins.input", lambda q: next(feed))
         cli.interactive_setup_all()
         return capsys.readouterr().out, store.load_shared_config()

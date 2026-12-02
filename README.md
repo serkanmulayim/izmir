@@ -19,6 +19,7 @@ flowchart LR
   signed by Izmir; revoke any device at once.
 - One listener per Hermes, shared by every served profile; each profile keeps its own chats.
 - Sync with no loss while offline, delivery status, typing, approval and question cards, files both ways.
+- A home chat for cron results (`deliver: izmir`) and `hermes send --to izmir`.
 
 **Status:** early development.
 

@@ -3,7 +3,8 @@
 Every profile that enables Izmir gets its own adapter; they share one listener (see server.Hub) whose address and
 port are set once per deployment (``hermes izmir setup``; plugin-data/izmir/config.json in the main home).
 Per profile .env: IZMIR_ENABLED (true enables the platform), IZMIR_NAME (profile name shown in the app),
-IZMIR_ALLOWED_USERS (``owner``: every paired device acts as the profile's owner).
+IZMIR_ALLOWED_USERS (``owner``: every paired device acts as the profile's owner), IZMIR_HOME_CHANNEL (the home
+chat's id: cron ``deliver: izmir`` and ``hermes send --to izmir`` go there), IZMIR_HOME_CHANNEL_NAME (its title).
 Spec: docs/chapters/api.md and docs/chapters/encryption-and-pairing-protocol.md.
 """
 
@@ -31,7 +32,8 @@ try:  # aiohttp comes with Hermes's [messaging] extra; without it the CLI still 
 except ImportError:
     Hub = ProfileApi = None  # checked by check_requirements()
 from . import crypto
-from .store import CHATS_DB, Store, data_dir, devices_store, load_shared_config, profile_id
+from .store import (CHATS_DB, DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, Store, data_dir, devices_store,
+                    load_shared_config, profile_id)
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +133,35 @@ def _delete_hermes_sessions(chat_id: str) -> bool:
     return True
 
 
+def home_chat() -> tuple[str, str]:
+    """(home chat id or "" when off, its title) from this profile's env."""
+    chat_id = (get_scoped_secret(HOME_ENV, "") or "").strip()
+    return chat_id, (get_scoped_secret(HOME_NAME_ENV, "") or "").strip() or DEFAULT_HOME_NAME
+
+
+def accepts(store: Store, chat_id: str, home: tuple[str, str]) -> bool:
+    """Whether a message for ``chat_id`` is kept: the home chat is (re)created when needed; a chat the user
+    deleted takes no more messages."""
+    if home[0] and chat_id == home[0]:
+        store.ensure_conversation(chat_id, home[1])
+        return True
+    return not store.is_deleted(chat_id)
+
+
+def file_body(store: Store, chat_id: str, path: str, caption: Optional[str], voice: bool = False,
+              file_name: Optional[str] = None) -> dict[str, Any]:
+    """Keep an encrypted copy of a local file; returns the message body announcing it (with the file key)."""
+    data = Path(path).read_bytes()
+    name = file_name or Path(path).name
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    row = store.add_file(chat_id, data)
+    body = {"file_id": row["id"], "key": row["key"], "name": name, "mime": mime, "size": len(data),
+            "caption": caption or "", "voice": voice}
+    if mime.startswith("image/"):
+        body["thumb"] = _thumbnail(data)
+    return body
+
+
 def server_name() -> str:
     """Profile name shown in the app: IZMIR_NAME, else the profile id ("Hermes" for the main profile)."""
     name = (get_scoped_secret("IZMIR_NAME", "") or "").strip()
@@ -164,6 +195,7 @@ class IzmirAdapter(BasePlatformAdapter):
         self._data = data_dir()  # this profile's Izmir folder (bound now, while the profile scope is active)
         self._profile = profile_id()  # this profile's id in URLs
         self._name = server_name()  # shown in the app
+        self._home = home_chat()  # (home chat id, title), read while the profile scope is active
         self._store: Optional[Store] = None  # this profile's database while connected
         self._keys: Optional[Store] = None  # the deployment database (its Keyring encrypts this profile's data)
         self._server: Optional[ProfileApi] = None  # this profile's API while connected
@@ -338,7 +370,7 @@ class IzmirAdapter(BasePlatformAdapter):
         if not self._store or not self._server:
             return SendResult(success=False, error="not connected", retryable=True)
         message_id = uuid.uuid4().hex
-        if self._store.is_deleted(chat_id):  # the user deleted this chat: drop late replies quietly
+        if not accepts(self._store, chat_id, self._home):  # the user deleted this chat: drop late replies quietly
             return SendResult(success=True, message_id=message_id)
         self._store.add_message(message_id, chat_id, "agent", mtype, body, "sent")
         if mtype != "metrics":
@@ -367,16 +399,9 @@ class IzmirAdapter(BasePlatformAdapter):
         """Keep an encrypted copy of a local file and announce it (the file key is inside the encrypted body)."""
         if not self._store:
             return SendResult(success=False, error="not connected", retryable=True)
-        if self._store.is_deleted(chat_id):  # the user deleted this chat: keep no copy
+        if not accepts(self._store, chat_id, self._home):  # the user deleted this chat: keep no copy
             return SendResult(success=True, message_id=uuid.uuid4().hex)
-        data = await asyncio.to_thread(Path(path).read_bytes)
-        name = file_name or Path(path).name
-        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        row = await asyncio.to_thread(self._store.add_file, chat_id, data)
-        body = {"file_id": row["id"], "key": row["key"], "name": name, "mime": mime, "size": len(data),
-                "caption": caption or "", "voice": voice}
-        if mime.startswith("image/"):
-            body["thumb"] = _thumbnail(data)
+        body = await asyncio.to_thread(file_body, self._store, chat_id, path, caption, voice, file_name)
         return self._post(chat_id, "file", body)
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
@@ -546,7 +571,39 @@ def _env_enablement() -> dict | None:
     """Seed ``extra`` from the profile's env so env-only setups appear in `gateway status`."""
     if not check_requirements():
         return None
-    return seed_extra_from_env((("IZMIR_ENABLED", "enabled", None),))
+    return seed_extra_from_env((("IZMIR_ENABLED", "enabled", None),), home_env=HOME_ENV)  # home: cron, `hermes send`
+
+
+async def standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Optional[str] = None,
+                          media_files: Optional[list] = None, force_document: bool = False) -> dict[str, Any]:
+    """Deliver without a gateway in this process (`hermes send`, cron run elsewhere): write the message into this
+    profile's store; the running gateway's server sees it within a few seconds (see server.SYNC_RECHECK_S)."""
+    def write() -> list[str]:
+        """Store the text and files; returns their message ids."""
+        keys = devices_store()
+        store = Store(data_dir() / CHATS_DB, keyring=keys.keyring)
+        try:
+            home = home_chat()
+            if not accepts(store, chat_id, home):
+                return []
+            ids = []
+            if message.strip():
+                ids.append(uuid.uuid4().hex)
+                store.add_message(ids[-1], chat_id, "agent", "text", {"text": message}, "sent")
+            for item in media_files or []:
+                path, voice = (item[0], bool(item[1])) if isinstance(item, (tuple, list)) else (item, False)
+                ids.append(uuid.uuid4().hex)
+                store.add_message(ids[-1], chat_id, "agent", "file", file_body(store, chat_id, str(path), None, voice),
+                                  "sent")
+            return ids
+        finally:
+            store.close()
+            keys.close()
+    try:
+        ids = await asyncio.to_thread(write)
+    except Exception as exc:  # reported to Hermes, which shows it to the caller
+        return {"error": f"izmir: {exc}"}
+    return {"success": True, "message_id": ids[-1] if ids else uuid.uuid4().hex}
 
 
 def register(ctx) -> None:
@@ -557,6 +614,7 @@ def register(ctx) -> None:
         name=PLATFORM, label="Izmir", adapter_factory=lambda cfg: IzmirAdapter(cfg),
         check_fn=check_requirements, validate_config=validate_config, is_connected=is_connected,
         required_env=["IZMIR_ENABLED"],
+        cron_deliver_env_var=HOME_ENV, standalone_sender_fn=standalone_send,
         install_hint="Run `hermes izmir setup <profile>` for each profile, then `hermes izmir pair`.",
         setup_fn=interactive_setup,
         env_enablement_fn=_env_enablement,

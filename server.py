@@ -39,6 +39,7 @@ SIGNATURE_HEADER = "X-Izmir-Signature"  # ECDSA signature of a request (by the a
 TOKEN_HEADER = "X-Izmir-Token"  # unsigned calls, when Izmir has a passphrase: the token derived from it
 UNSIGNED_PATHS = tuple(r.path for r in ROUTES if not r.signed)  # the only requests without signing
 HUB_VERSION = 1  # interface between the shared hub and each profile's plugin copy
+SYNC_RECHECK_S = 2.0  # a waiting sync re-reads the store this often: picks up messages written by `hermes send`
 HUB_MODULE = "_izmir_hub"  # sys.modules key: each profile has its own copy of this plugin, the hub is shared
 MAX_BODY_BYTES = 256 * 1024  # request body limit for JSON calls
 MAX_FILE_BYTES = 25 * 1024 * 1024  # largest file an app may upload (plain size)
@@ -229,7 +230,7 @@ class ProfileApi:
             if events or remaining <= 0 or self.closed:
                 break
             try:
-                await asyncio.wait_for(self._changed.wait(), timeout=remaining)
+                await asyncio.wait_for(self._changed.wait(), timeout=min(remaining, SYNC_RECHECK_S))
             except asyncio.TimeoutError:
                 pass
         now = time.time()

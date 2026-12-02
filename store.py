@@ -92,6 +92,9 @@ def deployment_dir() -> Path:
     return path
 
 
+HOME_ENV = "IZMIR_HOME_CHANNEL"  # per profile .env: the home chat's id (Hermes reads it for cron and `hermes send`)
+HOME_NAME_ENV = "IZMIR_HOME_CHANNEL_NAME"  # per profile .env: the home chat's title when it is created
+DEFAULT_HOME_NAME = "Hermes updates"  # title when IZMIR_HOME_CHANNEL_NAME is not set
 DEPLOYMENT_DB = "deployment.db"  # devices, pairing codes and KEKs
 CHATS_DB = "chats.db"  # one profile's conversations
 
@@ -485,6 +488,13 @@ class Store:
                 self._db.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone())
             self._event("conversation", data)
         return data
+
+    def ensure_conversation(self, conversation_id: str, title: str) -> None:
+        """Create the conversation with ``title`` if it does not exist, also after the user deleted it."""
+        with self._lock:
+            self._db.execute("DELETE FROM deleted WHERE conversation_id = ?", (conversation_id,))
+            if self._db.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone() is None:
+                self._touch_conversation(conversation_id, title)
 
     def is_deleted(self, conversation_id: str) -> bool:
         """True if the user deleted this conversation (replies still in flight are dropped)."""
