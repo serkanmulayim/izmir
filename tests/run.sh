@@ -33,6 +33,10 @@ if [ "$HEAD" != "$PIN" ]; then
     echo "Note: hermes-agent is at ${HEAD:0:12}; Izmir's tests are pinned to ${PIN:0:12}."
 fi
 
+# Make sure nothing from this run keeps running, also after a failure or Ctrl-C.
+cleanup() { pkill -f "$IZMIR/tests/test_izmir.py" 2>/dev/null || true; }
+trap cleanup EXIT INT TERM
+
 cd "$AGENT"
 # Prepare (or refresh) Hermes's isolated test environment; quick when it is already current.
 ./setup-hermes.sh --runtime-only --test-environment
