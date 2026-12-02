@@ -116,7 +116,9 @@ waiting up to `wait` seconds when there are none.
 | `conversation_deleted` | `{id}` |
 
 `more: true`: call again with `wait=0`. `cursor=-1` returns no events, only the latest cursor. `typing` lists
-conversations where Hermes is typing. Unknown kinds are ignored. `cursor=0` replays the whole history.
+conversations where Hermes is typing. Unknown kinds are ignored. `cursor=0` replays the whole history. Behind an
+HTTPS proxy that limits request time ([proxy route](setup.md#https-proxy-cloudflare-tunnel); Cloudflare: about
+120 s), keep `wait` below the limit, e.g. 90.
 
 **Starting on a new device**, without replaying everything:
 1. `GET …/sync?cursor=-1`: the latest cursor, to follow news from now on.

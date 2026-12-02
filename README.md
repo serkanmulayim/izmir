@@ -11,7 +11,8 @@ flowchart LR
     Izmir --> P2["Profile B"]
 ```
 
-- End-to-end encrypted messages, chat names and files (AES-256-GCM), over pinned HTTPS.
+- End-to-end encrypted messages, chat names and files (AES-256-GCM), over pinned HTTPS, or through an HTTPS
+  proxy such as Cloudflare Tunnel.
 - QR pairing; every call signed by a key held in the phone's hardware, every answer signed by Izmir; revoke any
   device at once.
 - One listener per Hermes, shared by every served profile; each profile keeps its own chats.

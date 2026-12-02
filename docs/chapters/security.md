@@ -12,7 +12,8 @@ Every request travels over HTTPS, and the content inside it is encrypted a secon
 app and Izmir.
 
 - **HTTPS can end before Izmir.** Services that put Hermes on the internet, such as Cloudflare Tunnel or other
-  reverse proxies, terminate TLS on their own servers and read the traffic there. With end-to-end encryption,
+  reverse proxies ([HTTPS proxy route](setup.md#https-proxy-cloudflare-tunnel)), terminate TLS on their own
+  servers and read the traffic there. With end-to-end encryption,
   what they see is ciphertext: messages, chat names and files stay readable only to your app and your Izmir,
   whichever route connects them.
 - **HTTP middleware can log what passes through.** Proxies, load balancers and debugging tools in front of a
@@ -37,7 +38,7 @@ cache and logs, so data at rest on the Hermes machine is protected only as well 
 | Someone who ends or breaks HTTPS on the path (a proxy, a tunnel or VPN provider), or a log of the traffic, reads chats | Message bodies, titles and files are end-to-end encrypted between the app and Izmir with AES-256-GCM ([encryption](encryption-and-pairing-protocol.md#3-encryption)) |
 | Someone on the path changes, moves or replays a message into another place | GCM tags with AAD bound to conversation, message, sender and type; a changed or moved blob does not decrypt |
 | A fake server during pairing | The QR carries Izmir's pairing key; only that server can read the pairing request |
-| Someone on the path reads ids or sizes | HTTPS only; the app trusts exactly Izmir's certificate (its fingerprint is in the QR) |
+| Someone on the path reads ids or sizes | HTTPS only; the app trusts exactly Izmir's certificate (its fingerprint is in the QR). On the HTTPS proxy route, the proxy you chose sees ids, sizes and timing, not content |
 | Someone calls the API, or replays, changes or forges a request (e.g. an approval answer) | Every request except `health`/`pair` is signed by the app's signing key, which never leaves the phone's hardware; Izmir refuses unknown, changed, stale (±5 min) and repeated requests. No secret travels with a request ([signed requests](encryption-and-pairing-protocol.md#6-signed-requests-and-responses)) |
 | Someone on the path forges or replays Izmir's responses | Every response is signed with Izmir's pairing key and bound to the request's nonce; the app refuses unsigned or changed responses |
 | A copy of the app's data | The device keys stay in the phone's hardware key store, so a copy cannot sign requests or unlock new KEKs |
@@ -52,7 +53,7 @@ cache and logs, so data at rest on the Hermes machine is protected only as well 
 |---|---|---|
 | Master key | `master.key` on the Hermes machine | Seals the KEKs in `deployment.db` |
 | Pairing key (P-256) | `server_key.pem` on the Hermes machine; public half in each QR | Authenticates Izmir during pairing; signs every response |
-| TLS certificate | `tls.pem` on the Hermes machine; its fingerprint in each QR | HTTPS for every request |
+| TLS certificate | `tls.pem` on the Hermes machine; its fingerprint in each QR | HTTPS for every request (on the proxy route, from the proxy to Izmir) |
 | Device keys (P-256) | The app's hardware key store; Izmir keeps the public halves | Agreement key: receives KEKs. Signing key: signs every request |
 | KEKs | Izmir (sealed) and every paired app | Wrap the per-message DEKs |
 | DEK / file key | Inside each envelope / message | Encrypts one message, title or file |

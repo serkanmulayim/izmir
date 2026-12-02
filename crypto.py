@@ -33,6 +33,20 @@ TAG_BYTES = 16  # full GCM tag
 CHUNK_BYTES = 64 * 1024  # plaintext bytes per file chunk
 SEALED_CHUNK_BYTES = IV_BYTES + CHUNK_BYTES + TAG_BYTES  # bytes per full encrypted chunk
 PAIR_PREFIX = "izmir1."  # pairing text (and QR content) prefix
+QR_TLS_PROXY = 0x01  # pairing flag: HTTPS ends at a proxy; the app checks the certificate against public CAs
+QR_KNOWN_FLAGS = QR_TLS_PROXY  # every flag this protocol defines; a QR with any other bit set is refused
+
+
+def plain_ssl_context_class() -> type:
+    """Python's own ``ssl.SSLContext``, even when a library replaced it process-wide for clients.
+
+    Hermes injects ``truststore`` (the OS trust store) into ``ssl``; on macOS its context checks peers through
+    the Security framework, which fails every server-side handshake. Its class subclasses the original one.
+    """
+    for cls in ssl.SSLContext.__mro__:
+        if cls.__module__ == "ssl" and cls.__name__ == "SSLContext":
+            return cls
+    return ssl.SSLContext
 
 
 class CryptoError(Exception):
@@ -242,28 +256,36 @@ def ecdsa_ok(public: bytes, text: str, signature: str) -> bool:
         return False
 
 
-def pairing_text(app_address: str, code: str, server_public: bytes, tls_fingerprint: bytes) -> str:
+def pairing_text(app_address: str, code: str, server_public: bytes, tls_fingerprint: bytes, flags: int = 0) -> str:
     """The text a QR carries, kept short so the QR stays small: ``izmir1.`` + base64url of the bytes
     [address length][address, UTF-8][code, 9 ASCII bytes "XXXX-XXXX"][server public key, compressed, 33 bytes]
-    [SHA-256 of the TLS certificate, 32 bytes]. The app trusts only that certificate."""
+    [SHA-256 of the TLS certificate, 32 bytes][flags, 1 byte, only when not 0]. Without flags the app trusts only
+    that certificate; with [QR_TLS_PROXY] it checks the certificate against public CAs for the address's host."""
     address = app_address.encode()
-    if len(address) > 255 or len(code) != 9:
-        raise ValueError("address too long or bad code")
+    if len(address) > 255 or len(code) != 9 or flags & ~QR_KNOWN_FLAGS:
+        raise ValueError("address too long, bad code or unknown flag")
     key = load_public(server_public).public_bytes(serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint)
-    return PAIR_PREFIX + b64e(bytes([len(address)]) + address + code.encode() + key + tls_fingerprint)
+    tail = bytes([flags]) if flags else b""
+    return PAIR_PREFIX + b64e(bytes([len(address)]) + address + code.encode() + key + tls_fingerprint + tail)
 
 
 def parse_pairing(text: str) -> dict[str, Any]:
-    """The parts of a pairing text: {a: address, c: code, k: server key (uncompressed), t: certificate SHA-256}."""
+    """The parts of a pairing text: {a: address, c: code, k: server key (uncompressed), t: certificate SHA-256,
+    f: flags (0 when absent)}."""
     if not text.startswith(PAIR_PREFIX):
         raise CryptoError("not a pairing text")
     raw = b64d(text[len(PAIR_PREFIX):])
     n = raw[0]
-    if len(raw) != 1 + n + 9 + 33 + 32:
+    base = 1 + n + 9 + 33 + 32
+    if len(raw) not in (base, base + 1):
         raise CryptoError("damaged pairing text")
+    flags = raw[base] if len(raw) > base else 0
+    if flags & ~QR_KNOWN_FLAGS:
+        raise CryptoError("pairing text from a newer Izmir; update the app")
     key = load_public(raw[1 + n + 9:1 + n + 42]).public_bytes(serialization.Encoding.X962,
                                                                serialization.PublicFormat.UncompressedPoint)
-    return {"a": raw[1:1 + n].decode(), "c": raw[1 + n:1 + n + 9].decode(), "k": key, "t": raw[-32:]}
+    return {"a": raw[1:1 + n].decode(), "c": raw[1 + n:1 + n + 9].decode(), "k": key, "t": raw[base - 32:base],
+            "f": flags}
 
 
 # -- the server's keys ----------------------------------------------------------------------------
@@ -327,8 +349,11 @@ class Keyring:
 
     def tls_context(self) -> ssl.SSLContext:
         """Server TLS context with Izmir's own certificate (apps pin it; no certificate authority)."""
-        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context = plain_ssl_context_class()(ssl.PROTOCOL_TLS_SERVER)
+        # Python 3.10+ servers default to TLS 1.2 or newer. Not set here: ssl.py's setters look up the module's
+        # (possibly replaced) SSLContext and recurse; reading is safe.
+        if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+            raise RuntimeError("izmir: this Python allows TLS below 1.2; Izmir needs 1.2 or newer.")
         context.load_cert_chain(self._tls_file())
         return context
 

@@ -442,7 +442,8 @@ def test_shared_settings_are_kept_unless_a_change_is_confirmed(env, monkeypatch,
     _, manager, tmp_path = env
     from importlib import import_module
     store = import_module(manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0] + ".store")
-    assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8790, "app_address": ""}  # from the fixture
+    assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8790, "app_address": "",
+                                         "tls_proxy": False}  # from the fixture
     answers: list = []
     monkeypatch.setattr("builtins.input", lambda q: answers.append(q) or "n")
     _cli(manager, izmir_cmd="setup", port=8800, host=None, name="", yes=False, app_address=None)
@@ -452,7 +453,8 @@ def test_shared_settings_are_kept_unless_a_change_is_confirmed(env, monkeypatch,
     assert store.load_shared_config()["port"] == 8800  # confirmed
     # No change asked: no question; the app address is saved without one and goes into the pairing text.
     _cli(manager, izmir_cmd="setup", port=None, host=None, name="", yes=False, app_address="192.168.1.30:8790")
-    assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8800, "app_address": "192.168.1.30:8790"}
+    assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8800, "app_address": "192.168.1.30:8790",
+                                         "tls_proxy": False}
     _cli(manager, izmir_cmd="status")
     out = capsys.readouterr().out
     assert "127.0.0.1:8800" in out and "192.168.1.30:8790" in out
@@ -1045,6 +1047,45 @@ def test_each_database_has_only_its_own_tables(tmp_path, env):
     assert not {"devices", "nonces"} & tables(old / "chats.db")
 
 
+def test_https_proxy_route(env, monkeypatch, capsys):
+    """Setup's proxy route (e.g. Cloudflare Tunnel): saved, shown, flagged in the QR, and asked again on re-runs."""
+    _, manager, _tmp = env
+    from importlib import import_module
+    package = manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0]
+    store, crypto, cli = (import_module(f"{package}.{m}") for m in ("store", "crypto", "cli"))
+    # Without the flag the QR is as before (no flags byte); with it, the app is told to check a public certificate.
+    plain = App(None, crypto).parse(_pair_code(manager, capsys))
+    assert plain["f"] == 0
+    _cli(manager, izmir_cmd="setup", port=None, host=None, name="", yes=False, app_address="izmir.example.com:443",
+         tls_proxy=True)
+    out = capsys.readouterr().out
+    assert store.load_shared_config()["tls_proxy"] is True and "pair again" in out
+    assert "originServerName: izmir" in out and "hostname: izmir.example.com" in out and "tls.pem" in out
+    parsed = App(None, crypto).parse(_pair_code(manager, capsys))
+    assert parsed["f"] == crypto.QR_TLS_PROXY and parsed["a"] == "izmir.example.com:443" and len(parsed["t"]) == 32
+    _cli(manager, izmir_cmd="status")
+    assert "public certificate" in capsys.readouterr().out
+    # A flag this protocol does not define is refused (an app must not guess how to trust the server).
+    text = crypto.pairing_text("h:1", "ABCD-EFGH", crypto.public_bytes(ec.generate_private_key(ec.SECP256R1())), b"\0" * 32, 1)
+    raw = crypto.b64d(text[len(crypto.PAIR_PREFIX):])
+    with pytest.raises(crypto.CryptoError):
+        crypto.parse_pairing(crypto.PAIR_PREFIX + crypto.b64e(raw[:-1] + bytes([0x02])))
+    with pytest.raises(ValueError):
+        crypto.pairing_text("h:1", "ABCD-EFGH", crypto.public_bytes(ec.generate_private_key(ec.SECP256R1())), b"\0" * 32, 0x02)
+    # Interactive re-run: the route is asked again (Enter keeps 3); choosing 1 switches back and warns.
+    monkeypatch.setattr(cli, "_profiles", lambda: [("default", True)])
+    answers = iter(["", "", ""])  # route, address, profiles: all kept
+    monkeypatch.setattr("builtins.input", lambda q: next(answers))
+    cli.interactive_setup_all()
+    assert store.load_shared_config()["tls_proxy"] is True
+    answers = iter(["1", "192.168.1.30:8790", ""])
+    cli.interactive_setup_all()
+    out = capsys.readouterr().out
+    assert "must pair again" in out
+    assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8790, "app_address": "192.168.1.30:8790",
+                                          "tls_proxy": False}
+
+
 def test_crypto_vectors():
     """The shared test vectors (tests/vectors.json, also checked by apps) still hold."""
     import vectors
@@ -1066,3 +1107,24 @@ def test_pairing_qr_is_drawn_without_libraries():
     assert hashlib.sha256(bits.encode()).hexdigest() == "ea1955133339364c22f09fd0f6eb20cc005a17077b131658fe33e4881c2e7a79"
     lines = qr.terminal("hello izmir").splitlines()
     assert len(lines) == (21 + 4 + 1) // 2 and all(line.endswith("\x1b[0m") for line in lines)
+
+
+def test_https_works_when_ssl_is_replaced_by_truststore(env, monkeypatch):
+    """Hermes injects truststore into ssl (on macOS its contexts fail server handshakes); Izmir must still serve."""
+    truststore = pytest.importorskip("truststore")
+    registry, _manager, _tmp = env
+    adapter = _adapter(registry, monkeypatch, [])
+
+    async def flow():
+        truststore.inject_into_ssl()  # as Hermes does at start
+        try:
+            assert await adapter.connect()
+        finally:
+            truststore.extract_from_ssl()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                assert (await http.get("/v1/health")).json()["server"] == "izmir"
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())

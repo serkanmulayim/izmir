@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import crypto, qr
-from .store import PAIR_CODE_TTL_S, Store, devices_store, load_shared_config, profile_id, save_shared_config
+from .store import (PAIR_CODE_TTL_S, Store, deployment_dir, devices_store, load_shared_config, profile_id,
+                    save_shared_config)
 
 DEFAULT_PORT = 8790  # same default as the adapter
 DEFAULT_HOST = "127.0.0.1"  # loopback only; a tunnel or proxy exposes it
@@ -40,6 +41,10 @@ def setup(parser: argparse.ArgumentParser) -> None:
     s.add_argument("--app-address", default=None,
                    help="host:port your phone uses to reach Izmir (e.g. a LAN IP, a Tailscale name, or the "
                         "machine running the tunnel). Put in the pairing QR so the app needs no typing")
+    s.add_argument("--tls-proxy", action=argparse.BooleanOptionalAction, default=None,
+                   help="HTTPS ends at a proxy in front of Izmir (Cloudflare Tunnel, Caddy, nginx); apps then check "
+                        "the proxy's public certificate instead of pinning Izmir's. Apps paired before a change "
+                        "pair again")
     s.add_argument("--name", default="", help="Name of this profile in the app (default: the profile name)")
     s.add_argument("--yes", action="store_true", help="Change the shared address or port without asking")
     s.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)  # used for linked profiles
@@ -70,20 +75,28 @@ def profile_values(name: str) -> dict[str, str]:
 
 
 def settle_shared(host: Optional[str], port: Optional[int], confirm: Callable[[str], bool],
-                  app_address: Optional[str] = None) -> dict:
+                  app_address: Optional[str] = None, tls_proxy: Optional[bool] = None) -> dict:
     """Shared settings after this setup: address and port kept unless a change is asked for and confirmed."""
     if port is not None and not 1 <= port <= 65535:
         raise SystemExit("izmir: --port must be 1-65535")
     current = load_shared_config()
     if current is None:
-        chosen = {"host": host or DEFAULT_HOST, "port": port or DEFAULT_PORT, "app_address": app_address or ""}
-        save_shared_config(chosen["host"], chosen["port"], chosen["app_address"])
+        chosen = {"host": host or DEFAULT_HOST, "port": port or DEFAULT_PORT, "app_address": app_address or "",
+                  "tls_proxy": bool(tls_proxy)}
+        save_shared_config(chosen["host"], chosen["port"], chosen["app_address"], chosen["tls_proxy"])
         print(f"Shared Izmir listener set to {chosen['host']}:{chosen['port']} (used by every profile).")
         return chosen
     if app_address is not None and app_address != current["app_address"]:
         save_shared_config(current["host"], current["port"], app_address)
         current["app_address"] = app_address
         print(f"Address for apps set to {app_address or '(none: the app asks for it)'}.")
+    if tls_proxy is not None and tls_proxy != current["tls_proxy"]:
+        save_shared_config(current["host"], current["port"], tls_proxy=tls_proxy)
+        current["tls_proxy"] = tls_proxy
+        # Apps choose how to trust the server when they pair, so a switch needs a new pairing.
+        print("HTTPS proxy route " + ("on: apps check the proxy's public certificate." if tls_proxy else
+                                      "off: apps pin Izmir's own certificate.")
+              + " Apps paired before this change must pair again.")
     wanted = {"host": host or current["host"], "port": port or current["port"]}
     if (wanted["host"], wanted["port"]) == (current["host"], current["port"]):
         print(f"Izmir already listens on {current['host']}:{current['port']} for this Hermes; keeping it.")
@@ -162,6 +175,8 @@ def _setup_other(args: argparse.Namespace) -> None:
                         ("--name", args.name or None)):
         if value is not None:
             forwarded += [flag, str(value)]
+    if getattr(args, "tls_proxy", None) is not None:
+        forwarded.append("--tls-proxy" if args.tls_proxy else "--no-tls-proxy")
     if args.yes:
         forwarded.append("--yes")
     _run_hermes(name, *forwarded, "--quiet")
@@ -201,7 +216,7 @@ def print_pair_code(store: Store) -> str:
     code = store.new_pair_code()
     shared = load_shared_config() or {}
     text = crypto.pairing_text(shared.get("app_address", ""), code, store.keyring.public,
-                               store.keyring.tls_fingerprint)
+                               store.keyring.tls_fingerprint, crypto.QR_TLS_PROXY if shared.get("tls_proxy") else 0)
     print()
     print(qr.terminal(text))
     print(f"  Scan this in your Izmir app, or paste the text:\n\n  {text}\n")
@@ -258,6 +273,23 @@ def choose_profiles(answer: str, names: list[str]) -> "Optional[set[str]]":
     return chosen
 
 
+def print_proxy_help(shared: dict) -> None:
+    """How to put an HTTPS proxy (Cloudflare Tunnel or another) in front of Izmir, with this setup's values."""
+    port, cert = shared["port"], deployment_dir() / "tls.pem"
+    host = shared.get("app_address", "").rsplit(":", 1)[0] or "<your host name>"
+    print("The proxy holds a public certificate for your host name and forwards to Izmir on this machine. It checks")
+    print(f"Izmir's own certificate ({cert}, name 'izmir'), so that hop stays verified too.")
+    print("  Cloudflare Tunnel (cloudflared on this machine), in its config.yml:")
+    print("    ingress:")
+    print(f"      - hostname: {host}")
+    print(f"        service: https://127.0.0.1:{port}")
+    print("        originRequest:")
+    print("          originServerName: izmir")
+    print(f"          caPool: {cert}")
+    print("      - service: http_status:404")
+    print(f"  Other proxies (Caddy, nginx): forward to https://127.0.0.1:{port}, trusting that certificate.")
+
+
 def with_port(address: str, port: int) -> str:
     """``address`` as host:port; a bare host gets ``port`` (said on screen). Empty stays empty."""
     address = address.strip()
@@ -283,32 +315,43 @@ def interactive_setup_all() -> None:
     print("Izmir setup. Enter keeps the value in brackets.\n")
     shared = load_shared_config()
     port = (shared or {}).get("port", DEFAULT_PORT)
-    if shared is None:
-        print("How will your phone reach this Hermes?")
-        print("  1) Through a tunnel (recommended when Hermes runs in a VM or on a server)")
-        print("     Izmir accepts connections from this machine only. A tunnel carries the phone's traffic here:")
-        print(f"     - SSH, on a computer the phone can reach: ssh -N -g -L {port}:127.0.0.1:{port} <user>@<this machine>")
-        print(f"     - Tailscale, on this machine:            tailscale serve --bg --tcp={port} tcp://127.0.0.1:{port}")
-        print("  2) Directly")
-        print(f"     Izmir accepts connections on every network of this machine, at port {port}. The phone connects")
-        print("     to this machine itself: its LAN IP on the same Wi-Fi, or a public IP or host name with the port")
-        print("     forwarded to it.")
-        direct = _prompt("Choose 1 or 2", "1") == "2"
-        host = "0.0.0.0" if direct else DEFAULT_HOST
-    else:
-        direct = shared["host"] not in LOOPBACK
-        host = shared["host"]
-        print(f"Izmir listens on {shared['host']}:{shared['port']} (change with --host/--port).")
+    # The route is asked on every run; Enter keeps the current one.
+    current = "1" if shared is None or (shared["host"] in LOOPBACK and not shared["tls_proxy"]) else (
+        "3" if shared["tls_proxy"] else "2")
+    if shared:
+        print(f"Izmir listens on {shared['host']}:{shared['port']} (change the port with --port).\n")
+    print("How will your phone reach this Hermes?")
+    print("  1) Through a tunnel (recommended when Hermes runs in a VM or on a server)")
+    print("     Izmir accepts connections from this machine only. A tunnel carries the phone's traffic here:")
+    print(f"     - SSH, on a computer the phone can reach: ssh -N -g -L {port}:127.0.0.1:{port} <user>@<this machine>")
+    print(f"     - Tailscale, on this machine:            tailscale serve --bg --tcp={port} tcp://127.0.0.1:{port}")
+    print("  2) Directly")
+    print(f"     Izmir accepts connections on every network of this machine, at port {port}. The phone connects")
+    print("     to this machine itself: its LAN IP on the same Wi-Fi, or a public IP or host name with the port")
+    print("     forwarded to it.")
+    print("  3) Through Cloudflare Tunnel or another HTTPS proxy, at a public host name")
+    print("     Izmir accepts connections from this machine only; the proxy (e.g. cloudflared on this machine)")
+    print("     forwards to it. Apps check the proxy's public certificate instead of pinning Izmir's.")
+    while (route := _prompt("Choose 1, 2 or 3", current)) not in ("1", "2", "3"):
+        print("  Answer 1, 2 or 3.")
+    host = "0.0.0.0" if route == "2" else DEFAULT_HOST
+    if shared and route != current and "3" in (route, current):
+        print("  Switching to or from the proxy route: apps paired before must pair again.")
     print("\nThe address your phone dials, as host:port. It goes into the pairing QR; leave empty to type it in the app.")
-    if direct:
+    if route == "2":
         print(f"  This machine's LAN IP (e.g. 192.168.1.20:{port}), or its public IP or host name")
         print(f"  (e.g. hermes.example.com:{port}).")
+    elif route == "3":
+        print("  The proxy's public host name; the port is 443 unless the proxy uses another (e.g. izmir.example.com).")
     else:
         print(f"  SSH tunnel: the IP of the computer running it and the tunnel's port (e.g. 192.168.1.30:{port}).")
         print(f"  Tailscale: this machine's Tailscale name (e.g. my-hermes:{port}).")
     app_address = with_port(_prompt("Address for your phone (host:port)", (shared or {}).get("app_address", "")),
-                            (shared or {}).get("port", DEFAULT_PORT))
-    settle_shared(host, None, lambda q: True, app_address)
+                            443 if route == "3" else port)
+    shared = settle_shared(host, None, lambda q: True, app_address, route == "3")
+    if route == "3":
+        print()
+        print_proxy_help(shared)
     profiles = _profiles()
     print("\nProfiles of this Hermes:")
     for i, (name, on) in enumerate(profiles, 1):
@@ -347,7 +390,7 @@ def handle(args: argparse.Namespace) -> None:
         return
     if (args.izmir_cmd == "setup" and not any(getattr(args, k, None) for k in ("host", "port", "app_address", "name",
                                                                                "yes", "quiet"))
-            and os.isatty(0) and os.isatty(1)):
+            and getattr(args, "tls_proxy", None) is None and os.isatty(0) and os.isatty(1)):
         if messaging_missing():
             raise SystemExit(f"izmir: {MESSAGING_HINT}")
         interactive_setup_all()
@@ -366,13 +409,16 @@ def handle(args: argparse.Namespace) -> None:
         if args.izmir_cmd == "setup":
             if messaging_missing():
                 raise SystemExit(f"izmir: {MESSAGING_HINT}")
-            shared = settle_shared(args.host, args.port, (lambda q: True) if args.yes else _ask, args.app_address)
+            shared = settle_shared(args.host, args.port, (lambda q: True) if args.yes else _ask, args.app_address,
+                                   getattr(args, "tls_proxy", None))
             save_env_values(**profile_values(args.name))
             if getattr(args, "quiet", False):
                 return
             print(f"Izmir enabled for profile '{profile_id()}'. Restart the gateway: hermes gateway restart. "
                   f"Then pair: {_cmd()} pair")
-            if shared["host"] in LOOPBACK:
+            if shared.get("tls_proxy"):
+                print_proxy_help(shared)
+            elif shared["host"] in LOOPBACK:
                 port = shared["port"]
                 print(f"Izmir listens on this machine only (127.0.0.1:{port}). To reach it from a phone, pick one:")
                 print(f"  Direct:     {_cmd()} setup --host 0.0.0.0 --yes   (LAN, or a public IP/host name)")
@@ -389,6 +435,9 @@ def handle(args: argparse.Namespace) -> None:
             where = f"{shared['host']}:{shared['port']}" if shared else f"not set up (run `{_cmd()} setup`)"
             print(f"Shared listener:  {where}")
             print(f"Address for apps: {(shared or {}).get('app_address') or '(not set; the app asks for it)'}")
+            if shared:
+                print("Apps trust:       " + ("the proxy's public certificate (HTTPS proxy route)" if shared["tls_proxy"]
+                                              else "Izmir's own certificate (pinned)"))
             print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")
             if messaging_missing():
                 print(MESSAGING_HINT)

@@ -106,22 +106,28 @@ def chats_store(keyring: "crypto.Keyring") -> "Store":
 
 
 def load_shared_config() -> Optional[dict[str, Any]]:
-    """The deployment-wide settings {host, port, app_address}, or None if not set up yet."""
+    """The deployment-wide settings {host, port, app_address, tls_proxy}, or None if not set up yet."""
     path = deployment_dir() / "config.json"
     try:
         data = json.loads(path.read_text())
         return {"host": str(data["host"]), "port": int(data["port"]),
-                "app_address": str(data.get("app_address") or "")}
+                "app_address": str(data.get("app_address") or ""), "tls_proxy": bool(data.get("tls_proxy", False))}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def save_shared_config(host: str, port: int, app_address: Optional[str] = None) -> None:
-    """Write the deployment-wide settings (used by every profile); ``app_address`` None keeps the saved one."""
+def save_shared_config(host: str, port: int, app_address: Optional[str] = None,
+                       tls_proxy: Optional[bool] = None) -> None:
+    """Write the deployment-wide settings (used by every profile); ``app_address`` or ``tls_proxy`` None keeps
+    the saved value. ``tls_proxy``: HTTPS ends at a proxy (e.g. Cloudflare Tunnel) that forwards to Izmir."""
     path = deployment_dir() / "config.json"
+    saved = load_shared_config() or {}
     if app_address is None:
-        app_address = (load_shared_config() or {}).get("app_address", "")
-    path.write_text(json.dumps({"host": host, "port": port, "app_address": app_address}, indent=2) + "\n")
+        app_address = saved.get("app_address", "")
+    if tls_proxy is None:
+        tls_proxy = saved.get("tls_proxy", False)
+    path.write_text(json.dumps({"host": host, "port": port, "app_address": app_address, "tls_proxy": tls_proxy},
+                               indent=2) + "\n")
     path.chmod(0o600)
 
 

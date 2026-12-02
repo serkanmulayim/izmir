@@ -20,7 +20,7 @@ hermes gateway restart
 ```
 
 `setup` asks (Enter keeps the value in brackets):
-1. **How the phone reaches this Hermes** ([routes](#2-routes)), first time only.
+1. **How the phone reaches this Hermes** ([routes](#2-routes)), on every run (Enter keeps the current one).
 2. **Address for your phone** (`host:port`); it goes into the pairing QR.
 3. **Profiles to serve** and each one's name in the app. Every served profile keeps its own chats.
 
@@ -28,21 +28,46 @@ Izmir uses only libraries that come with Hermes. If Hermes's messaging extra is 
 shows the command: `hermes pm install --extra messaging`.
 
 Without questions (scripts): `hermes izmir setup [<profile>] --app-address <host:port> [--name <name>]
-[--host <address>] [--port <port>] [--yes]`.
+[--host <address>] [--port <port>] [--tls-proxy | --no-tls-proxy] [--yes]`.
 
 ## 2. Routes
 
 One listener per Hermes, shared by all profiles. Izmir serves HTTPS only, with its own certificate; apps trust
-exactly that certificate ([security](security.md)). Two settings decide the route: where Izmir **listens**, and
-the **address the phone dials** (it goes into the QR).
+exactly that certificate ([security](security.md)), except on the HTTPS proxy route. Two settings decide the
+route: where Izmir **listens**, and the **address the phone dials** (it goes into the QR).
 
 | Route | When | Izmir listens on | Also needed | Phone dials |
 |---|---|---|---|---|
 | SSH tunnel | Hermes in a VM or on a server the phone cannot reach | this machine only (`127.0.0.1`, default) | on a computer the phone can reach: `ssh -N -g -L 8790:127.0.0.1:8790 <user>@<hermes machine>` | that computer's IP and port, e.g. `192.168.1.30:8790` |
 | Tailscale | the phone is on your tailnet | this machine only (`127.0.0.1`, default) | on the Hermes machine: `tailscale serve --bg --tcp=8790 tcp://127.0.0.1:8790` (as an administrator) | the Tailscale name, e.g. `my-hermes:8790` |
 | Direct | the phone can reach the Hermes machine itself | every network of this machine | for the internet: a forwarded port | the machine's LAN IP (`192.168.1.20:8790`), or its public IP or host name |
+| HTTPS proxy | a public host name, reachable from anywhere (Cloudflare Tunnel, Caddy, nginx) | this machine only (`127.0.0.1`, default) | the proxy, forwarding to Izmir ([below](#https-proxy-cloudflare-tunnel)) | the host name, e.g. `izmir.example.com:443` |
 
 `-g` lets other devices (the phone) use the tunnel; without it, only the tunnel computer itself can.
+
+### HTTPS proxy (Cloudflare Tunnel)
+
+The proxy holds a publicly trusted certificate for your host name and forwards to Izmir; apps check that
+certificate instead of pinning Izmir's (a flag in the QR tells them). Content stays end-to-end encrypted and every
+request and response stays signed, so the proxy cannot read or forge them. Setup route 3 (or `--tls-proxy`)
+prints this, with your values. For Cloudflare Tunnel, `cloudflared` on the Hermes machine, in its `config.yml`:
+
+```
+ingress:
+  - hostname: izmir.example.com
+    service: https://127.0.0.1:8790
+    originRequest:
+      originServerName: izmir                                   # the name in Izmir's certificate
+      caPool: /home/me/.hermes/plugin-data/izmir/tls.pem        # Izmir's own certificate (setup prints the path)
+  - service: http_status:404
+```
+
+- Other proxies (Caddy, nginx): forward to `https://127.0.0.1:8790`, trusting `tls.pem` for the name `izmir`.
+- Switching to or from this route: apps paired before pair again (they choose how to trust the server at pairing).
+- Cloudflare ends a request after about 120 seconds; apps keep their [sync](api.md#4-sync) waits shorter.
+- Quick test without a domain: `cloudflared tunnel --url https://127.0.0.1:8790 --origin-server-name izmir
+  --origin-ca-pool ~/.hermes/plugin-data/izmir/tls.pem` prints a temporary `*.trycloudflare.com` address, which
+  changes on every start (set it with `--app-address <name>:443`).
 
 ## 3. Pair a phone
 
@@ -82,7 +107,7 @@ stays in `plugin-data`, so a reinstall keeps every phone paired. To remove every
 
 | Setting | Stored in | Default |
 |---|---|---|
-| Listen address, port, address for apps | `config.json` (shared) | `127.0.0.1`, 8790, empty |
+| Listen address, port, address for apps, HTTPS proxy route | `config.json` (shared) | `127.0.0.1`, 8790, empty, off |
 | `IZMIR_ENABLED`, `IZMIR_NAME` | profile `.env` | written by `setup`; name = profile name |
 | `IZMIR_ALLOWED_USERS` | profile `.env` | `owner` (every paired phone acts as `owner`) |
 

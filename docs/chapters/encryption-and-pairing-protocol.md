@@ -14,7 +14,9 @@
 ## 1. Overview
 
 - Every request travels over HTTPS. Izmir's certificate is self-signed; apps trust exactly the one whose SHA-256
-  is in the pairing QR (pinning), with no certificate authority or host name check.
+  is in the pairing QR (pinning), with no certificate authority or host name check. On the
+  [HTTPS proxy route](setup.md#https-proxy-cloudflare-tunnel), flagged in the QR, HTTPS ends at the proxy and apps
+  check its certificate against public certificate authorities and the host name instead.
 - Inside HTTPS, message bodies, conversation titles and files are encrypted a second time, end to end, between
   the app and Izmir ([section 3](#3-encryption)).
 - Every request after pairing is signed by a key held in the phone's hardware, and every response by Izmir
@@ -92,6 +94,7 @@ text is pasted into it. The content is `izmir1.` + base64url of these bytes:
 | 9 | `c`: one-time code `XXXX-XXXX` (5 minutes, single use) |
 | 33 | `k`: Izmir's pairing **public** key, in compressed form |
 | 32 | `t`: SHA-256 of Izmir's TLS certificate (DER), which the app pins |
+| 0 or 1 | `f`: flags, present only when not 0. Bit 0: HTTPS proxy route; check the certificate against public CAs and the host of `a` instead of pinning `t`. Any other bit: refuse the QR (it comes from a newer Izmir) |
 
 ### Names used in pairing
 
@@ -135,7 +138,7 @@ sequenceDiagram
     participant I as Izmir
     U->>I: hermes izmir pair
     Note over I: new one-time code (5 min)
-    I-->>A: QR or text: a (address), c (code), k (pairing public key), t (certificate hash)
+    I-->>A: QR or text: a (address), c (code), k (pairing public key), t (certificate hash), f (flags)
     Note over A: create agreement key and signing key in hardware<br/>one-time key pair e, es = ECDH(e, k)
     A->>I: POST /v1/pair {epk: e public, box(code, name, agree_key, sign_key)}<br/>HTTPS pinned to t
     Note over I: es = ECDH(pairing private key, epk), open the box<br/>redeem the code, new device_id, store both public keys<br/>one-time key pair s, ee = ECDH(s, epk)
