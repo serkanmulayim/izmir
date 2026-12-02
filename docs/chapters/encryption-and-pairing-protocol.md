@@ -21,6 +21,8 @@
   the app and Izmir ([section 3](#3-encryption)).
 - Every request after pairing is signed by a key held in the phone's hardware, and every response by Izmir
   ([section 6](#6-signed-requests-and-responses)). No secret travels with a request.
+- Optionally, pairing also needs a passphrase that the user types in the app; it is mixed into the pairing keys
+  and never sent ([passphrase](#passphrase)).
 - The requests themselves are listed in the [API](api.md).
 
 ## 2. Keys
@@ -94,7 +96,8 @@ text is pasted into it. The content is `izmir1.` + base64url of these bytes:
 | 9 | `c`: one-time code `XXXX-XXXX` (5 minutes, single use) |
 | 33 | `k`: Izmir's pairing **public** key, in compressed form |
 | 32 | `t`: SHA-256 of Izmir's TLS certificate (DER), which the app pins |
-| 0 or 1 | `f`: flags, present only when not 0. Bit 0: HTTPS proxy route; check the certificate against public CAs and the host of `a` instead of pinning `t`. Any other bit: refuse the QR (it comes from a newer Izmir) |
+| 0 or 1 | `f`: flags, present only when not 0. Bit 0: HTTPS proxy route; check the certificate against public CAs and the host of `a` instead of pinning `t`. Bit 1: pairing needs the passphrase. Any other bit: refuse the QR (it comes from a newer Izmir) |
+| 0 or 16 | salt of the passphrase, present only with bit 1 |
 
 ### Names used in pairing
 
@@ -105,6 +108,7 @@ text is pasted into it. The content is `izmir1.` + base64url of these bytes:
 | `s` | Izmir's one-time key pair; its private half is discarded after the response |
 | `epk` | a one-time **public** key on the wire: `e`'s in the request, `s`'s in the response |
 | `es`, `ee` | shared secrets: `es = ECDH(e, k)`, `ee = ECDH(e, s)`; computed by both sides, never sent |
+| `p` | the passphrase key ([passphrase](#passphrase)); empty when Izmir has no passphrase |
 | `device_id` | Izmir's random id for this app; each paired app has its own |
 | box | one AES-256-GCM sealed blob (`IV \| ciphertext \| tag`, base64url) |
 
@@ -116,19 +120,33 @@ text is pasted into it. The content is `izmir1.` + base64url of these bytes:
    pinned to `t`:
    - `epk`: `e`'s public key (uncompressed, base64url);
    - `box`: `{code, device_name, agree_key, sign_key}` (the two public keys, uncompressed, base64url), sealed with
-     `HKDF(es, "pair-req")` and AAD `izmir/v1|pair|req|<epk>`.
+     `HKDF(es‖p, "pair-req")` and AAD `izmir/v1|pair|req|<epk>`.
 2. **Izmir** computes the same `es` from its pairing private key and `epk`, opens the box and redeems the code
    (an unknown, used or expired code is refused). It creates a new `device_id`, stores the two public keys under
    it, creates a one-time key pair `s`, computes `ee = ECDH(s, epk)` and responds:
    - `epk`: `s`'s public key;
    - `box`: `{device_id, current, epk, keys}` (every KEK, locked to the agreement key as in
-     [key delivery](#5-key-delivery)), sealed with `HKDF(es‖ee, "pair-resp")` and AAD
+     [key delivery](#5-key-delivery)), sealed with `HKDF(es‖ee‖p, "pair-resp")` and AAD
      `izmir/v1|pair|resp|<app epk>|<Izmir epk>`.
 3. **The app** computes `ee`, opens the box, unlocks the KEKs with its agreement key and discards `e`.
 
 Only the holder of the QR can build a request Izmir accepts, and only the Izmir named in the QR can read it.
 `ee` uses two keys that are discarded after pairing, so a later leak of `server_key.pem` does not open recorded
 pairings.
+
+### Passphrase
+
+`hermes izmir setup` or `hermes izmir passphrase` can set a pairing passphrase. Izmir keeps only a random 16-byte
+salt and `p = PBKDF2-HMAC-SHA256(passphrase, salt, 600000 rounds, 32 bytes)`, over the UTF-8 of the passphrase's
+NFKC form without surrounding spaces. The QR carries the salt (flag bit 1); the app asks for the passphrase,
+derives `p` and mixes it into both pairing keys. Changing or removing the passphrase affects only later pairings.
+
+With a passphrase, the two unsigned requests also need a token: `X-Izmir-Token: base64url(HKDF(p, "api-token"))`.
+Without it, `health` and `pair` answer 403 `passphrase_required` before anything is counted, so strangers can't
+use up pairing attempts or codes. A paired app signs `health` instead (no token; the answer is signed too). A
+pairing request with the right token but a box not sealed with `p` gets `bad_passphrase` and counts like a wrong
+code. The token does not reveal the passphrase, and guessing the passphrase from it also needs the salt, which is
+only in the QR.
 
 ```mermaid
 sequenceDiagram
@@ -138,10 +156,10 @@ sequenceDiagram
     participant I as Izmir
     U->>I: hermes izmir pair
     Note over I: new one-time code (5 min)
-    I-->>A: QR or text: a (address), c (code), k (pairing public key), t (certificate hash), f (flags)
-    Note over A: create agreement key and signing key in hardware<br/>one-time key pair e, es = ECDH(e, k)
+    I-->>A: QR or text: a (address), c (code), k (pairing public key), t (certificate hash), f (flags), salt
+    Note over A: create agreement key and signing key in hardware<br/>one-time key pair e, es = ECDH(e, k)<br/>p from the typed passphrase (if flagged)
     A->>I: POST /v1/pair {epk: e public, box(code, name, agree_key, sign_key)}<br/>HTTPS pinned to t
-    Note over I: es = ECDH(pairing private key, epk), open the box<br/>redeem the code, new device_id, store both public keys<br/>one-time key pair s, ee = ECDH(s, epk)
+    Note over I: es = ECDH(pairing private key, epk), open the box with p<br/>redeem the code, new device_id, store both public keys<br/>one-time key pair s, ee = ECDH(s, epk)
     I->>A: {epk: s public, box(device_id, current, epk, keys)}<br/>KEKs locked to the agreement key
     Note over A: ee = ECDH(e, s public), open the box<br/>unlock the KEKs in hardware, discard e
 ```

@@ -8,6 +8,7 @@ default. Spec: docs/chapters/api.md and docs/chapters/encryption-and-pairing-pro
 """
 
 import asyncio
+import hmac
 import json
 import logging
 import re
@@ -23,7 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import crypto
 from .openapi import ROUTES
-from .store import Store
+from .store import Store, load_passphrase
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ DEVICE_HEADER = "X-Izmir-Device"  # signed calls: the device id from pairing
 TIME_HEADER = "X-Izmir-Time"  # signed calls: Unix time in seconds when the app sent it
 NONCE_HEADER = "X-Izmir-Nonce"  # signed calls: a random value used once
 SIGNATURE_HEADER = "X-Izmir-Signature"  # ECDSA signature of a request (by the app) or of an answer (by Izmir)
+TOKEN_HEADER = "X-Izmir-Token"  # unsigned calls, when Izmir has a passphrase: the token derived from it
 UNSIGNED_PATHS = tuple(r.path for r in ROUTES if not r.signed)  # the only requests without signing
 HUB_VERSION = 1  # interface between the shared hub and each profile's plugin copy
 HUB_MODULE = "_izmir_hub"  # sys.modules key: each profile has its own copy of this plugin, the hub is shared
@@ -292,7 +294,9 @@ class Hub:
         await web.TCPSite(self._runner, host, port, ssl_context=self.devices.keyring.tls_context()).start()
         # One real HTTPS request to ourselves: catches anything that breaks TLS here (e.g. a library that replaced
         # Python's ssl for the whole process). Izmir keeps running; the error says what to do.
-        self.tls_problem = await crypto.https_self_check(host, self.port, self.devices.keyring.tls_path)
+        passphrase = load_passphrase()
+        self.tls_problem = await crypto.https_self_check(host, self.port, self.devices.keyring.tls_path,
+                                                         token=crypto.api_token(passphrase[1]) if passphrase else "")
         if self.tls_problem:
             logger.error("[Izmir] HTTPS self-check failed: %s. Apps cannot connect. Run `hermes izmir status` to "
                          "check again after a fix.", self.tls_problem)
@@ -333,10 +337,17 @@ class Hub:
 
     @web.middleware
     async def _auth(self, request: web.Request, handler):
-        """Check the app's protocol, then (except for health and pair) the request signature; sign the response."""
+        """Check the app's protocol, then the request signature (health and pair: the passphrase token instead, when
+        a passphrase is set; health may also come signed by a paired device); sign the response."""
         problem = _protocol_problem(request.headers.get(PROTOCOL_HEADER, "")) if request.path != "/v1/health" else None
-        if request.path in UNSIGNED_PATHS:
-            return _headers(_error(426, *problem) if problem else await _run(handler, request))
+        signed_health = request.path == "/v1/health" and DEVICE_HEADER in request.headers  # a paired app's check
+        if request.path in UNSIGNED_PATHS and not signed_health:
+            if problem:
+                return _headers(_error(426, *problem))
+            if not _token_ok(request.headers.get(TOKEN_HEADER, "")):
+                # Before any counting: strangers can't use up pairing attempts or learn anything.
+                return _headers(_error(403, "passphrase_required", "This Izmir asks for its pairing passphrase."))
+            return _headers(await _run(handler, request))
         nonce = request.headers.get(NONCE_HEADER, "")
         if problem:
             response = _error(426, *problem)
@@ -409,7 +420,8 @@ class Hub:
 
         The request box (code, device name, the device's two public keys) is sealed to the server's static key
         from the QR, so only this server can read it. The answer box (device id, current KEK id, every KEK
-        wrapped to the device's key-agreement key) is sealed with both ECDH secrets.
+        wrapped to the device's key-agreement key) is sealed with both ECDH secrets. With a pairing passphrase, its
+        key is mixed into both box keys, so a request made without it cannot be read.
         """
         now = time.monotonic()
         while self._pair_attempts and now - self._pair_attempts[0] > PAIR_LIMIT[1]:
@@ -420,15 +432,21 @@ class Hub:
         body = await _json(request)
         keyring = self.devices.keyring
         app_epk = str(body.get("epk") or "")
+        passphrase = load_passphrase()
+        psk = passphrase[1] if passphrase else b""  # mixed into both pairing keys; never sent
         try:
             app_public = crypto.load_public(crypto.b64d(app_epk))
             es = crypto.ecdh(keyring.static, app_public)
-            req = json.loads(crypto.unseal(crypto.pair_req_key(es), crypto.b64d(str(body.get("box") or "")),
+            req = json.loads(crypto.unseal(crypto.pair_req_key(es, psk), crypto.b64d(str(body.get("box") or "")),
                                            crypto.pair_req_aad(app_epk)))
             code, device_name = str(req["code"]), str(req.get("device_name") or "device")
             agree_public, sign_public = crypto.b64d(str(req["agree_key"])), crypto.b64d(str(req["sign_key"]))
             crypto.load_public(agree_public), crypto.load_public(sign_public)  # valid P-256 points
         except (crypto.CryptoError, ValueError, KeyError, TypeError):
+            if passphrase:  # most likely a wrong passphrase: counted like a wrong code
+                self.devices.count_failed_guess()
+                return _error(403, "bad_passphrase", "Wrong passphrase, or an old code. Check the passphrase, or run "
+                                                     "`hermes izmir pair` for a new code.")
             return _error(400, "bad_pairing", "Could not read the pairing request. Run `hermes izmir pair` and "
                                               "scan the new code.")
         device_id = self.devices.redeem_pair_code(code, device_name)
@@ -438,7 +456,7 @@ class Hub:
         self.devices.set_device_keys(device_id, agree_public, sign_public)
         server_eph = ec.generate_private_key(ec.SECP256R1())
         server_epk = crypto.b64e(crypto.public_bytes(server_eph))
-        resp_key = crypto.pair_resp_key(es, crypto.ecdh(server_eph, app_public))
+        resp_key = crypto.pair_resp_key(es, crypto.ecdh(server_eph, app_public), psk)
         payload = {"device_id": device_id, **self._wrapped_keys(device_id, agree_public)}
         box = crypto.seal(resp_key, json.dumps(payload).encode(), crypto.pair_resp_aad(app_epk, server_epk))
         logger.info("izmir: paired device %s (%s)", device_id[:8], device_name[:40])
@@ -474,6 +492,12 @@ def set_shared_hub(hub: Optional[Hub]) -> None:
     """Publish (or clear) the gateway's hub."""
     holder = sys.modules.setdefault(HUB_MODULE, types.ModuleType(HUB_MODULE))
     holder.hub = hub
+
+
+def _token_ok(token: str) -> bool:
+    """True when Izmir has no passphrase, or ``token`` is the one derived from it."""
+    passphrase = load_passphrase()
+    return passphrase is None or hmac.compare_digest(token.encode(), crypto.api_token(passphrase[1]).encode())
 
 
 def _protocol_problem(header: str) -> Optional[tuple[str, str]]:
@@ -524,9 +548,17 @@ async def _json(request: web.Request) -> dict[str, Any]:
     """Request body as a JSON object (400 otherwise; 413 above the JSON size limit)."""
     if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
         raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY_BYTES, actual_size=request.content_length)
+    if BODY_KEY in request:  # signed calls: the bytes the signature check read
+        raw = request[BODY_KEY]
+    else:  # pairing (unsigned): read here, never more than the JSON limit (a body may come without a length)
+        chunks, total = [], 0
+        async for chunk in request.content.iter_chunked(64 * 1024):
+            total += len(chunk)
+            if total > MAX_BODY_BYTES:
+                raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY_BYTES, actual_size=total)
+            chunks.append(chunk)
+        raw = b"".join(chunks)
     try:
-        # Signed calls: the bytes the signature check read; pairing: read here.
-        raw = request[BODY_KEY] if BODY_KEY in request else await request.read()
         body = json.loads(raw)
     except Exception:
         raise web.HTTPBadRequest(reason="Body must be JSON.")

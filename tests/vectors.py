@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import json
 import sys
+import unicodedata
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent  # tests folder
@@ -90,6 +91,21 @@ def build(c) -> dict:
         "tls_fingerprint": c.b64e(_hex(200, 32)),
     }
 
+    # Pairing with a passphrase: its key (PBKDF2 over the NFKC form without surrounding spaces; "ﬁ" becomes "fi") is
+    # mixed into both pairing keys; the QR carries the passphrase flag and the salt.
+    phrase, salt = "  Çok gizli parola ﬁ 7 ", _hex(220, 16)
+    psk = c.passphrase_key(phrase, salt)
+    v["passphrase"] = {
+        "passphrase": phrase, "normalized": "Çok gizli parola fi 7", "salt": salt.hex(),
+        "iterations": c.PASSPHRASE_ITERATIONS, "key": psk.hex(), "api_token": c.api_token(psk),
+        "req_key": c.pair_req_key(es, psk).hex(), "resp_key": c.pair_resp_key(es, ee, psk).hex(),
+        "req_box": c.b64e(c.seal(c.pair_req_key(es, psk), req.encode(), c.pair_req_aad(app_epk), _hex(130, 12))),
+        "resp_box": c.b64e(c.seal(c.pair_resp_key(es, ee, psk), resp.encode(), c.pair_resp_aad(app_epk, server_epk),
+                                  _hex(140, 12))),
+        "pairing_text": c.pairing_text("192.168.1.30:8790", "ABCD-EFGH", c.public_bytes(server_static), _hex(200, 32),
+                                       salt=salt),
+    }
+
     # Signatures: a call signed by the device's signing key, and Izmir's answer signed by its pairing key
     # (deterministic ECDSA here, so the file is reproducible; apps must accept any valid signature).
     path, stamp, nonce = "/v1/p/default/cards/msg-00000001/answer?x=1", "1000", c.b64e(_hex(210, 16))
@@ -120,6 +136,9 @@ def check(c, vectors: dict) -> None:
     assert c.ecdsa_ok(c.b64d(s["sign_public"]), s["request_string"], s["request_signature"])
     assert c.ecdsa_ok(c.b64d(s["server_public"]), s["response_string"], s["response_signature"])
     assert not c.ecdsa_ok(c.b64d(s["sign_public"]), s["response_string"], s["request_signature"])
+    pp = vectors["passphrase"]
+    assert unicodedata.normalize("NFKC", pp["passphrase"]).strip() == pp["normalized"]
+    assert c.parse_pairing(pp["pairing_text"])["s"].hex() == pp["salt"]
 
 
 if __name__ == "__main__":

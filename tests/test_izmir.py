@@ -262,13 +262,128 @@ def test_pairing_is_rate_limited_and_codes_burn(env, monkeypatch, capsys):
                 for _ in range(5):
                     assert (await app.pair(text, code="ZZZZ-ZZZZ")).status_code == 403
                 assert (await app.pair(text)).status_code == 403  # burned
-                for _ in range(4):
+                # A body without a length is still capped before anyone is known (no 25 MB buffering).
+                async def endless():
+                    for _ in range(64):
+                        yield b"x" * 65536
+                big = await http.post("/v1/pair", content=endless(), headers={"X-Izmir-Protocol": "1"})
+                assert big.status_code == 413
+                for _ in range(3):
                     await app.pair(text, code="ZZZZ-ZZZZ")
                 assert (await app.pair(text, code="ZZZZ-ZZZZ")).status_code == 429
         finally:
             await adapter.disconnect()
 
     asyncio.run(flow())
+
+
+def test_pairing_passphrase(env, monkeypatch, capsys):
+    """With a passphrase, the QR carries only its salt; health and pair answer only with the token derived from it
+    (paired apps sign health instead); pairing needs the passphrase key; paired phones are not affected by a change;
+    and setup can keep, change or remove it."""
+    registry, manager, _ = env
+    adapter = _adapter(registry, monkeypatch, [])
+    from importlib import import_module
+    package = manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0]
+    store, cli = (import_module(f"{package}.{m}") for m in ("store", "cli"))
+    secret = "correct horse battery staple"
+
+    def typed(*answers):
+        """Hidden answers for the next passphrase questions."""
+        feed = iter(answers)
+        monkeypatch.setattr(cli, "_secret", lambda q: next(feed))
+
+    capsys.readouterr()
+    typed("short", "short", secret, "something else", secret, secret)  # too short, then a mismatch, then right
+    _cli(manager, izmir_cmd="passphrase", remove=False)
+    out = capsys.readouterr().out
+    assert "at least 8 characters" in out and "differ" in out and "Longer is stronger" in out
+    salt, key = store.load_passphrase()
+    assert len(salt) == 16 and key == _crypto(adapter).passphrase_key(f"  {secret} ", salt)  # spaces around ignored
+    assert secret not in (store.deployment_dir() / store.PASSPHRASE_FILE).read_text()  # only the derived key
+    _cli(manager, izmir_cmd="status")
+    assert "Passphrase:       set" in capsys.readouterr().out
+    _cli(manager, izmir_cmd="pair")
+    out = capsys.readouterr().out
+    assert "asks for the pairing passphrase" in out
+    text = next(l for l in out.splitlines() if l.strip().startswith("izmir1.")).strip()
+
+    async def flow():
+        assert await adapter.connect()
+        base = f"https://127.0.0.1:{adapter.port}"
+        try:
+            async with httpx.AsyncClient(base_url=base, timeout=10, verify=False) as http, \
+                    httpx.AsyncClient(base_url=base, timeout=10, verify=False) as raw:
+                app = App(http, _crypto(adapter))
+                c = app.c
+                parsed = app.parse(text)
+                assert parsed["f"] == c.QR_PASSPHRASE and parsed["s"] == salt
+                token = c.api_token(c.passphrase_key(secret, salt))
+                # Strangers: health and pair answer only with the token, before anything is counted.
+                P = {"X-Izmir-Protocol": "1"}
+                assert (await raw.get("/v1/health")).status_code == 403
+                assert (await raw.get("/v1/health", headers={"X-Izmir-Token": "x" * 43})).status_code == 403
+                assert (await raw.get("/v1/health", headers={"X-Izmir-Token": token})).status_code == 200
+                for _ in range(15):  # more than the pairing limit and the code's 5 tries: none of them counts
+                    r = await app.pair(text)  # no passphrase: no token
+                    assert r.status_code == 403 and r.json()["error"]["code"] == "passphrase_required"
+                    assert (await app.pair(text, passphrase="wrong passphrase")).status_code == 403
+                assert (await raw.post("/v1/pair", json={"epk": "AAAA", "box": "AAAA"}, headers=P)).status_code == 403
+                # With the right passphrase (its token and its key) pairing works.
+                ok = await app.pair(text, passphrase=secret)
+                assert ok.status_code == 200 and (await http.get("/v1/profiles")).status_code == 200
+                # A paired app checks health signed, with no token; the answer is signed too.
+                health = await http.get("/v1/health")
+                assert health.status_code == 200 and health.headers.get("X-Izmir-Signature")
+                forged = {**P, "X-Izmir-Device": app.device_id, "X-Izmir-Time": str(int(time.time())),
+                          "X-Izmir-Nonce": "A" * 22, "X-Izmir-Signature": "AAAA"}
+                assert (await raw.get("/v1/health", headers=forged)).status_code == 401
+                # The right token with a box not made with the passphrase key: counted, and 5 of them burn a code.
+                fresh = _pair_code(manager, capsys)
+                guesser = App(httpx.AsyncClient(base_url=base, timeout=10, verify=False), c)
+                guesser.http.headers["X-Izmir-Token"] = token
+                for _ in range(5):
+                    r = await guesser.pair(fresh)
+                    assert r.status_code == 403 and r.json()["error"]["code"] == "bad_passphrase"
+                assert (await guesser.pair(fresh, passphrase=secret)).status_code == 403  # burned
+                await guesser.http.aclose()
+                # A new passphrase does not affect a paired phone (its signed calls, health included).
+                typed("a brand new passphrase", "a brand new passphrase")
+                _cli(manager, izmir_cmd="passphrase", remove=False)
+                assert (await http.get("/v1/profiles")).status_code == 200
+                assert (await http.get("/v1/health")).status_code == 200
+                assert (await raw.get("/v1/health", headers={"X-Izmir-Token": token})).status_code == 403  # old token
+                # Removed: health is open again, the QR has no flag and the QR alone pairs.
+                _cli(manager, izmir_cmd="passphrase", remove=True)
+                assert (await raw.get("/v1/health")).status_code == 200
+                plain = _pair_code(manager, capsys)
+                other = App(httpx.AsyncClient(base_url=base, timeout=10, verify=False), c)
+                assert other.parse(plain)["f"] == 0 and (await other.pair(plain)).status_code == 200
+                await other.http.aclose()
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+    assert store.load_passphrase() is None
+    _cli(manager, izmir_cmd="status")
+    assert "Passphrase:       none" in capsys.readouterr().out
+    # Interactive setup: add (y), keep (Enter), change (c), remove (r).
+    monkeypatch.setattr(cli, "_profiles", lambda: [("default", True)])
+    for answer, hidden, expect in (("y", (secret, secret), True), ("", (), True),
+                                   ("c", ("another long one", "another long one"), True), ("r", (), False)):
+        before = store.load_passphrase()
+        feed = iter(["1", "my-hermes:8790", answer, ""])
+        monkeypatch.setattr("builtins.input", lambda q: next(feed))
+        monkeypatch.setattr(cli, "this_machine", lambda host: ["100.101.1.2"])
+        typed(*hidden)
+        cli.interactive_setup_all()
+        after = store.load_passphrase()
+        assert (after is not None) == expect
+        if answer == "":
+            assert after == before  # kept
+        if answer == "c":
+            assert after != before
+    assert "Pairing passphrase (optional)" in capsys.readouterr().out
 
 
 def test_undelivered_messages_reach_hermes_after_restart(env, monkeypatch, capsys):
@@ -1070,17 +1185,17 @@ def test_https_proxy_route(env, monkeypatch, capsys):
     text = crypto.pairing_text("h:1", "ABCD-EFGH", crypto.public_bytes(ec.generate_private_key(ec.SECP256R1())), b"\0" * 32, 1)
     raw = crypto.b64d(text[len(crypto.PAIR_PREFIX):])
     with pytest.raises(crypto.CryptoError):
-        crypto.parse_pairing(crypto.PAIR_PREFIX + crypto.b64e(raw[:-1] + bytes([0x02])))
+        crypto.parse_pairing(crypto.PAIR_PREFIX + crypto.b64e(raw[:-1] + bytes([0x04])))
     with pytest.raises(ValueError):
-        crypto.pairing_text("h:1", "ABCD-EFGH", crypto.public_bytes(ec.generate_private_key(ec.SECP256R1())), b"\0" * 32, 0x02)
+        crypto.pairing_text("h:1", "ABCD-EFGH", crypto.public_bytes(ec.generate_private_key(ec.SECP256R1())), b"\0" * 32, 0x04)
     # Interactive re-run: the route is asked again (Enter keeps 3); choosing 1 switches back and warns.
     monkeypatch.setattr(cli, "_profiles", lambda: [("default", True)])
-    answers = iter(["", "", ""])  # route, address, profiles: all kept
+    answers = iter(["", "", "", ""])  # route, address, passphrase (none), profiles: all kept
     monkeypatch.setattr("builtins.input", lambda q: next(answers))
     cli.interactive_setup_all()
     assert store.load_shared_config()["tls_proxy"] is True
     monkeypatch.setattr(cli, "this_machine", lambda host: [])  # 192.168.1.30 is another computer (the tunnel)
-    answers = iter(["1", "192.168.1.30:8790", ""])
+    answers = iter(["1", "192.168.1.30:8790", "", ""])
     cli.interactive_setup_all()
     out = capsys.readouterr().out
     assert "must pair again" in out
@@ -1102,7 +1217,7 @@ def test_setup_routes(env, monkeypatch, capsys):
 
     def run(*answers):
         """Interactive setup with these answers; returns what it printed and the saved settings."""
-        feed = iter(answers)
+        feed = iter(answers[:-1] + ("",) + answers[-1:])  # Enter at the passphrase question: none
         monkeypatch.setattr("builtins.input", lambda q: next(feed))
         cli.interactive_setup_all()
         return capsys.readouterr().out, store.load_shared_config()
@@ -1119,7 +1234,7 @@ def test_setup_routes(env, monkeypatch, capsys):
     assert "192.168.1.30 is not this machine's address" in out and shared["app_address"] == "192.168.1.20:8790"
     # 2) with this machine's Tailscale name: fine; no `tailscale serve` for this port.
     out, shared = run("2", "my-hermes:8790", "")
-    assert "Note:" not in out and "don't also run" in out and shared["host"] == "0.0.0.0"
+    assert "Note:" not in out and shared["host"] == "0.0.0.0"
     # 1) Through a forwarder, with this machine's LAN IP: a note (phones can't reach 127.0.0.1); kept on request.
     out, shared = run("1", "192.168.1.20:8790", "y", "")
     assert "this machine's own address" in out and shared["host"] == "127.0.0.1"

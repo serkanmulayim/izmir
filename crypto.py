@@ -3,7 +3,8 @@
 Every symmetric step is AES-256-GCM with a 12-byte random IV and a 16-byte tag; a sealed blob is
 ``IV | ciphertext | tag``. AAD strings bind each blob to its place (see docs/chapters/encryption-and-pairing-protocol.md#3-encryption) and
 are rebuilt by both sides, never sent. Pairing: P-256 ECDH (the app's ephemeral key with the server's static key
-from the QR, then with a server ephemeral key) and HKDF-SHA256.
+from the QR, then with a server ephemeral key) and HKDF-SHA256; an optional passphrase (PBKDF2) is mixed into both
+pairing keys, so a QR alone cannot pair.
 """
 
 import asyncio
@@ -16,6 +17,7 @@ import sqlite3
 import ssl
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -25,6 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.x509.oid import NameOID
 
 V = "izmir/v1"  # prefix of every AAD string and the HKDF salt
@@ -36,7 +39,11 @@ SEALED_CHUNK_BYTES = IV_BYTES + CHUNK_BYTES + TAG_BYTES  # bytes per full encryp
 PAIR_PREFIX = "izmir1."  # pairing text (and QR content) prefix
 TLS_NAME = "izmir"  # the name in Izmir's self-signed certificate (proxies verify it as the origin's name)
 QR_TLS_PROXY = 0x01  # pairing flag: HTTPS ends at a proxy; the app checks the certificate against public CAs
-QR_KNOWN_FLAGS = QR_TLS_PROXY  # every flag this protocol defines; a QR with any other bit set is refused
+QR_PASSPHRASE = 0x02  # pairing flag: pairing needs the passphrase; a 16-byte salt follows the flags byte
+QR_KNOWN_FLAGS = QR_TLS_PROXY | QR_PASSPHRASE  # every flag this protocol defines; a QR with any other bit is refused
+SALT_BYTES = 16  # passphrase salt
+PASSPHRASE_ITERATIONS = 600_000  # PBKDF2-HMAC-SHA256 rounds (slows down guessing)
+PASSPHRASE_MIN = 8  # shortest passphrase accepted
 
 
 def plain_ssl_context_class() -> type:
@@ -51,10 +58,11 @@ def plain_ssl_context_class() -> type:
     return ssl.SSLContext
 
 
-async def https_self_check(host: str, port: int, cert_file: Path, timeout: float = 5.0) -> Optional[str]:
+async def https_self_check(host: str, port: int, cert_file: Path, timeout: float = 5.0,
+                           token: str = "") -> Optional[str]:
     """One real HTTPS request to Izmir's own health endpoint; None when it answers with its own certificate,
     otherwise what failed, in words. Uses Python's own TLS (see [plain_ssl_context_class]), so a replaced
-    ``ssl`` module cannot hide a server-side failure."""
+    ``ssl`` module cannot hide a server-side failure. ``token``: the passphrase token, when one is set."""
     target = "127.0.0.1" if host in ("", "0.0.0.0") else host
     try:
         # Default client checks: the chain must lead to Izmir's own certificate, and the name must be TLS_NAME.
@@ -72,7 +80,8 @@ async def https_self_check(host: str, port: int, cert_file: Path, timeout: float
     except (OSError, asyncio.TimeoutError) as exc:
         return f"nothing answers on {target}:{port} ({exc or 'timed out'})"
     try:
-        writer.write(f"GET /v1/health HTTP/1.1\r\nHost: {TLS_NAME}\r\nConnection: close\r\n\r\n".encode())
+        token_line = f"X-Izmir-Token: {token}\r\n" if token else ""
+        writer.write(f"GET /v1/health HTTP/1.1\r\nHost: {TLS_NAME}\r\n{token_line}Connection: close\r\n\r\n".encode())
         await writer.drain()
         answer = await asyncio.wait_for(reader.read(64 * 1024), timeout)
     except (OSError, ssl.SSLError, asyncio.TimeoutError) as exc:
@@ -238,14 +247,28 @@ def pair_resp_aad(app_epk: str, server_epk: str) -> str:
     return f"{V}|pair|resp|{app_epk}|{server_epk}"
 
 
-def pair_req_key(es: bytes) -> bytes:
-    """Key of the app's pairing request (only the server's static key can derive it)."""
-    return hkdf(es, "pair-req")
+def passphrase_key(passphrase: str, salt: bytes) -> bytes:
+    """The pairing passphrase as a 32-byte key: PBKDF2-HMAC-SHA256 over its NFKC form without surrounding spaces."""
+    text = unicodedata.normalize("NFKC", passphrase).strip().encode()
+    return PBKDF2HMAC(algorithm=hashes.SHA256(), length=KEY_BYTES, salt=salt,
+                      iterations=PASSPHRASE_ITERATIONS).derive(text)
 
 
-def pair_resp_key(es: bytes, ee: bytes) -> bytes:
-    """Key of Izmir's pairing answer, from both shared secrets."""
-    return hkdf(es + ee, "pair-resp")
+def api_token(psk: bytes) -> str:
+    """The token apps send (``X-Izmir-Token``) with unsigned calls when Izmir has a passphrase; derived from the
+    passphrase key, so it does not reveal the passphrase."""
+    return b64e(hkdf(psk, "api-token"))
+
+
+def pair_req_key(es: bytes, psk: bytes = b"") -> bytes:
+    """Key of the app's pairing request (only the server's static key can derive it; with a passphrase, only
+    someone who also knows it). ``psk``: the passphrase key, or empty."""
+    return hkdf(es + psk, "pair-req")
+
+
+def pair_resp_key(es: bytes, ee: bytes, psk: bytes = b"") -> bytes:
+    """Key of Izmir's pairing answer, from both shared secrets (and the passphrase key, if any)."""
+    return hkdf(es + ee + psk, "pair-resp")
 
 
 def device_kek_aad(kek_id: str, device_id: str) -> str:
@@ -302,36 +325,44 @@ def ecdsa_ok(public: bytes, text: str, signature: str) -> bool:
         return False
 
 
-def pairing_text(app_address: str, code: str, server_public: bytes, tls_fingerprint: bytes, flags: int = 0) -> str:
+def pairing_text(app_address: str, code: str, server_public: bytes, tls_fingerprint: bytes, flags: int = 0,
+                 salt: Optional[bytes] = None) -> str:
     """The text a QR carries, kept short so the QR stays small: ``izmir1.`` + base64url of the bytes
     [address length][address, UTF-8][code, 9 ASCII bytes "XXXX-XXXX"][server public key, compressed, 33 bytes]
-    [SHA-256 of the TLS certificate, 32 bytes][flags, 1 byte, only when not 0]. Without flags the app trusts only
-    that certificate; with [QR_TLS_PROXY] it checks the certificate against public CAs for the address's host."""
+    [SHA-256 of the TLS certificate, 32 bytes][flags, 1 byte, only when not 0][passphrase salt, 16 bytes, only with
+    [QR_PASSPHRASE]]. Without flags the app trusts only that certificate; with [QR_TLS_PROXY] it checks the
+    certificate against public CAs for the address's host. ``salt`` (a passphrase is set) adds [QR_PASSPHRASE]."""
     address = app_address.encode()
-    if len(address) > 255 or len(code) != 9 or flags & ~QR_KNOWN_FLAGS:
-        raise ValueError("address too long, bad code or unknown flag")
+    if salt is not None:
+        flags |= QR_PASSPHRASE
+    if (len(address) > 255 or len(code) != 9 or flags & ~QR_KNOWN_FLAGS
+            or bool(flags & QR_PASSPHRASE) != (salt is not None and len(salt) == SALT_BYTES)):
+        raise ValueError("address too long, bad code, unknown flag or bad salt")
     key = load_public(server_public).public_bytes(serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint)
-    tail = bytes([flags]) if flags else b""
+    tail = bytes([flags]) + (salt or b"") if flags else b""
     return PAIR_PREFIX + b64e(bytes([len(address)]) + address + code.encode() + key + tls_fingerprint + tail)
 
 
 def parse_pairing(text: str) -> dict[str, Any]:
     """The parts of a pairing text: {a: address, c: code, k: server key (uncompressed), t: certificate SHA-256,
-    f: flags (0 when absent)}."""
+    f: flags (0 when absent), s: passphrase salt (None without [QR_PASSPHRASE])}."""
     if not text.startswith(PAIR_PREFIX):
         raise CryptoError("not a pairing text")
     raw = b64d(text[len(PAIR_PREFIX):])
     n = raw[0]
     base = 1 + n + 9 + 33 + 32
-    if len(raw) not in (base, base + 1):
-        raise CryptoError("damaged pairing text")
     flags = raw[base] if len(raw) > base else 0
     if flags & ~QR_KNOWN_FLAGS:
         raise CryptoError("pairing text from a newer Izmir; update the app")
+    expected = base + (1 + (SALT_BYTES if flags & QR_PASSPHRASE else 0) if flags else 0)
+    if len(raw) != expected:
+        raise CryptoError("damaged pairing text")
     key = load_public(raw[1 + n + 9:1 + n + 42]).public_bytes(serialization.Encoding.X962,
                                                                serialization.PublicFormat.UncompressedPoint)
     return {"a": raw[1:1 + n].decode(), "c": raw[1 + n:1 + n + 9].decode(), "k": key, "t": raw[base - 32:base],
-            "f": flags}
+            "f": flags, "s": raw[base + 1:] if flags & QR_PASSPHRASE else None}
+
+
 
 
 # -- the server's keys ----------------------------------------------------------------------------

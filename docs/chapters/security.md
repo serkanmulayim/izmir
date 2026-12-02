@@ -22,6 +22,9 @@ app and Izmir.
   service often write request and response bodies to their logs in plain text. With end-to-end encryption,
   those logs hold only ciphertext.
 
+With [Tailscale](tailscale.md), content is encrypted three times: Tailscale's own tunnel (WireGuard), HTTPS, and
+end-to-end encryption.
+
 **On the device.** Content reaches an app already encrypted. An app can keep it exactly as received and open it
 only for display, so its local copy is encrypted at rest without extra work, with the keys protected by the
 device's key store.
@@ -43,8 +46,10 @@ cache and logs, so data at rest on the Hermes machine is protected only as well 
 | Someone on the path forges or replays Izmir's responses | Every response is signed with Izmir's pairing key and bound to the request's nonce; the app refuses unsigned or changed responses |
 | A copy of the app's data | The device keys stay in the phone's hardware key store, so a copy cannot sign requests or unlock new KEKs |
 | Guessing a pairing code | 10 attempts/minute per server; a code dies after 5 wrong guesses, after use, and after 5 minutes |
+| Someone gets a pairing QR (a photo, a screen share) and pairs first | An optional pairing passphrase, typed in the app and never sent: without it the QR cannot pair ([passphrase](encryption-and-pairing-protocol.md#passphrase)). An additional measure: every later request is already signed by a paired device's key, so the passphrase guards the one step before a device has its key |
+| Strangers who reach the port probe Izmir or flood pairing | With a passphrase, `health` and `pair` answer only requests with the token derived from it (or, for `health`, signed by a paired device); everything else needs a device signature |
 | A lost phone | `izmir revoke <id>` locks it out at once and starts a new KEK, so it cannot read new messages |
-| A copy of Izmir's database or files | Stored encrypted; KEKs are sealed with the master key (file mode 0600); devices are stored only as public keys |
+| A copy of Izmir's folder alone (e.g. a backup) | Stored encrypted; KEKs are sealed with the master key (file mode 0600); devices are stored only as public keys. Hermes keeps its own plain copy on the same machine ([where it ends](#1-why-end-to-end-encryption)) |
 | The API reaches admin functions | Only chat requests exist; no config, profile, approval or shell endpoints |
 
 ## 3. Keys
@@ -55,6 +60,7 @@ cache and logs, so data at rest on the Hermes machine is protected only as well 
 | Pairing key (P-256) | `server_key.pem` on the Hermes machine; public half in each QR | Authenticates Izmir during pairing; signs every response |
 | TLS certificate | `tls.pem` on the Hermes machine; its fingerprint in each QR | HTTPS for every request (on the proxy route, from the proxy to Izmir) |
 | Device keys (P-256) | The app's hardware key store; Izmir keeps the public halves | Agreement key: receives KEKs. Signing key: signs every request |
+| Passphrase key | `passphrase.json` on the Hermes machine (only the salt and the derived key) | Mixed into the pairing keys, when a passphrase is set |
 | KEKs | Izmir (sealed) and every paired app | Wrap the per-message DEKs |
 | DEK / file key | Inside each envelope / message | Encrypts one message, title or file |
 

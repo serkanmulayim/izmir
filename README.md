@@ -13,8 +13,8 @@ flowchart LR
 
 - End-to-end encrypted messages, chat names and files (AES-256-GCM), over pinned HTTPS, or through an HTTPS
   proxy such as Cloudflare Tunnel.
-- QR pairing; every call signed by a key held in the phone's hardware, every answer signed by Izmir; revoke any
-  device at once.
+- QR pairing, with an optional passphrase; every call signed by a key held in the phone's hardware, every answer
+  signed by Izmir; revoke any device at once.
 - One listener per Hermes, shared by every served profile; each profile keeps its own chats.
 - Sync with no loss while offline, delivery status, typing, approval and question cards, files both ways.
 

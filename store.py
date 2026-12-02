@@ -22,6 +22,7 @@ PAIR_CODE_TTL_S = 300  # a pairing code (and its QR) is valid for 5 minutes
 PAIR_CODE_MAX_ATTEMPTS = 5  # wrong guesses allowed per code before it is burned
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"  # no 0/O, 1/I/L, U: easy to read and type
 TITLE_LEN = 60  # conversation title = first characters of its first message
+PASSPHRASE_FILE = "passphrase.json"  # pairing passphrase salt and derived key (deployment folder)
 
 # deployment.db: what the whole Hermes shares (the KEKs table is created by crypto.Keyring).
 _DEPLOYMENT_SCHEMA = """
@@ -128,6 +129,28 @@ def save_shared_config(host: str, port: int, app_address: Optional[str] = None,
         tls_proxy = saved.get("tls_proxy", False)
     path.write_text(json.dumps({"host": host, "port": port, "app_address": app_address, "tls_proxy": tls_proxy},
                                indent=2) + "\n")
+    path.chmod(0o600)
+
+
+def load_passphrase() -> Optional[tuple[bytes, bytes]]:
+    """The pairing passphrase as (salt, key) (``crypto.passphrase_key``), or None when none is set."""
+    try:
+        data = json.loads((deployment_dir() / PASSPHRASE_FILE).read_text())
+        return crypto.b64d(data["salt"]), crypto.b64d(data["key"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_passphrase(passphrase: Optional[str]) -> None:
+    """Set the pairing passphrase (a new salt; only the derived key is kept), or remove it with None. Phones already
+    paired are not affected; it is asked only when pairing."""
+    path = deployment_dir() / PASSPHRASE_FILE
+    if passphrase is None:
+        path.unlink(missing_ok=True)
+        return
+    salt = secrets.token_bytes(crypto.SALT_BYTES)
+    key = crypto.passphrase_key(passphrase, salt)
+    path.write_text(json.dumps({"salt": crypto.b64e(salt), "key": crypto.b64e(key)}) + "\n")
     path.chmod(0o600)
 
 

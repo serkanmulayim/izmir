@@ -24,7 +24,7 @@ class Signer(httpx.Auth):
 
     def auth_flow(self, request: httpx.Request):
         """Add the signature headers, send, then verify the answer (CryptoError if it is not Izmir's)."""
-        if request.url.path in ("/v1/health", "/v1/pair"):  # the only unsigned calls
+        if request.url.path == "/v1/pair":  # the only call a paired app never signs (health is signed, as in apps)
             yield request
             return
         c = self.app.c
@@ -60,13 +60,16 @@ class App:
     # -- pairing -------------------------------------------------------------------------
 
     def parse(self, text: str) -> dict[str, Any]:
-        """Contents of a pairing text: {a: app address, c: code, k: server public key, t: certificate hash}."""
+        """Contents of a pairing text: {a: app address, c: code, k: server public key, t: certificate hash,
+        f: flags, s: passphrase salt or None}."""
         return self.c.parse_pairing(text)
 
-    async def pair(self, text: str, device_name: str = "device", code: Optional[str] = None):
+    async def pair(self, text: str, device_name: str = "device", code: Optional[str] = None,
+                   passphrase: Optional[str] = None):
         """Run the pairing handshake; on success keep the device id and KEKs and sign every later call.
-        Returns the httpx response."""
+        ``passphrase``: typed by the user when the QR asks for one. Returns the httpx response."""
         data = self.parse(text)
+        psk = self.c.passphrase_key(passphrase, data["s"]) if passphrase is not None and data["s"] else b""
         self.server_key = data["k"]
         eph = ec.generate_private_key(ec.SECP256R1())
         epk = self.c.b64e(self.c.public_bytes(eph))
@@ -74,12 +77,13 @@ class App:
         req = json.dumps({"code": code if code is not None else data["c"], "device_name": device_name,
                           "agree_key": self.c.b64e(self.c.public_bytes(self.agree_key)),
                           "sign_key": self.c.b64e(self.c.public_bytes(self.sign_key))}).encode()
-        box = self.c.seal(self.c.pair_req_key(es), req, self.c.pair_req_aad(epk))
-        r = await self.http.post("/v1/pair", json={"epk": epk, "box": self.c.b64e(box)})
+        box = self.c.seal(self.c.pair_req_key(es, psk), req, self.c.pair_req_aad(epk))
+        headers = {"X-Izmir-Token": self.c.api_token(psk)} if psk else {}
+        r = await self.http.post("/v1/pair", json={"epk": epk, "box": self.c.b64e(box)}, headers=headers)
         if r.status_code != 200:
             return r
         resp = r.json()
-        resp_key = self.c.pair_resp_key(es, self.c.ecdh(eph, self.c.load_public(self.c.b64d(resp["epk"]))))
+        resp_key = self.c.pair_resp_key(es, self.c.ecdh(eph, self.c.load_public(self.c.b64d(resp["epk"]))), psk)
         self.paired = json.loads(self.c.unseal(resp_key, self.c.b64d(resp["box"]),
                                                self.c.pair_resp_aad(epk, resp["epk"])))
         self.device_id = self.paired["device_id"]

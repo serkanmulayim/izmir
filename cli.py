@@ -12,6 +12,7 @@ profile; each profile keeps its own chats in its own ``plugin-data/izmir``.
 import argparse
 import asyncio
 import concurrent.futures
+import getpass
 import ipaddress
 import re
 import importlib.util
@@ -23,15 +24,17 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import crypto, qr
-from .store import (PAIR_CODE_TTL_S, Store, deployment_dir, devices_store, load_shared_config, profile_id,
-                    save_shared_config)
+from .store import (PAIR_CODE_TTL_S, Store, deployment_dir, devices_store, load_passphrase, load_shared_config,
+                    profile_id, save_passphrase, save_shared_config)
 
 DEFAULT_PORT = 8790  # same default as the adapter
 DEFAULT_HOST = "127.0.0.1"  # loopback only; a tunnel or proxy exposes it
 LOOPBACK = ("127.0.0.1", "localhost", "::1")  # addresses that stay on this machine
 TAILNET = ipaddress.ip_network("100.64.0.0/10")  # the address range Tailscale gives machines
-PINNED = "Izmir's own certificate (certificate pinning: only the one whose fingerprint is in the QR)"
-PUBLIC = "the proxy's public certificate (checked against public certificate authorities and the host name)"
+PINNED = "Izmir's own certificate, by its fingerprint in the QR (certificate pinning)"
+PUBLIC = "the proxy's public certificate (checked against public certificate authorities)"
+PASSPHRASE_HELP = ("Typed in the app when a phone pairs, so a QR alone can't pair; it never crosses the network. "
+                   "Longer is stronger: four or more random words.")
 PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")  # Hermes's rule for profile names (skips e.g. .deleted)
 
 
@@ -64,6 +67,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
     sub.add_parser("status", help="Show the shared settings and whether this profile is enabled")
     sub.add_parser("pair", help=f"Show a pairing QR and text for a new phone (all Izmir profiles; valid "
                                 f"{PAIR_CODE_TTL_S // 60} minutes, single use)")
+    pp = sub.add_parser("passphrase", help="Set or change the pairing passphrase (asked in the app when a phone pairs)")
+    pp.add_argument("--remove", action="store_true", help="Pair without a passphrase from now on")
     sub.add_parser("devices", help="List paired devices")
     r = sub.add_parser("revoke", help="Revoke a paired device (also starts a new encryption key)")
     r.add_argument("device_id", help="Device id or its first characters (see the devices command)")
@@ -222,12 +227,16 @@ def print_pair_code(store: Store) -> str:
     """Create a pairing code, print its QR and pairing text; returns the code."""
     code = store.new_pair_code()
     shared = load_shared_config() or {}
+    passphrase = load_passphrase()
     text = crypto.pairing_text(shared.get("app_address", ""), code, store.keyring.public,
-                               store.keyring.tls_fingerprint, crypto.QR_TLS_PROXY if shared.get("tls_proxy") else 0)
+                               store.keyring.tls_fingerprint, crypto.QR_TLS_PROXY if shared.get("tls_proxy") else 0,
+                               passphrase[0] if passphrase else None)
     print()
     print(qr.terminal(text))
     print(f"  Scan this in your Izmir app, or paste the text:\n\n  {text}\n")
     print(f"  Valid for {PAIR_CODE_TTL_S // 60} minutes, single use. Pairs with every Izmir profile of this Hermes.")
+    if passphrase:
+        print("  The app asks for the pairing passphrase.")
     if not shared.get("app_address"):
         print(f"  No address for apps is set, so the app will ask for it. Set it once with "
               f"`{_cmd()} setup --app-address <host:port>`.")
@@ -285,9 +294,8 @@ def in_container() -> bool:
     return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
 
 
-CONTAINER_HINT = ("Hermes runs in a container. With the host network (Hermes's docker-compose.yml), choose as on the "
-                  "host itself. With published ports (-p), choose 2: Izmir must accept connections on the "
-                  "container's network, and the -p address decides who reaches it (see the setup docs).")
+CONTAINER_HINT = ("Hermes runs in a container: with the host network, choose as on the host; with published ports "
+                  "(-p), choose 2.")
 
 
 def lan_ip() -> str:
@@ -340,14 +348,12 @@ def print_route_help(route: str, shared: dict) -> None:
     """What else is needed for the chosen route, with this setup's values."""
     port = shared["port"]
     if route == "2":
-        print(f"Izmir accepts connections on all of this machine's networks (Ethernet, Wi-Fi, VPN) at port {port}.")
-        print("For Tailscale, choose 1 with `tailscale serve`; don't also run `tailscale serve` for this port with 2.")
+        print(f"Izmir accepts connections on all of this machine's networks at port {port}.")
     elif route == "1":
         print(f"Izmir accepts connections from this machine only (127.0.0.1:{port}). Start one forwarder:")
-        print(f"  SSH tunnel, on a computer the phone can reach: ssh -N -g -L {port}:127.0.0.1:{port} "
+        print(f"  Tailscale, here (as an administrator): tailscale serve --bg --tcp={port} tcp://127.0.0.1:{port}")
+        print(f"  SSH tunnel, on a computer the phone reaches: ssh -N -g -L {port}:127.0.0.1:{port} "
               "<user>@<this machine>")
-        print(f"  Tailscale, on this machine (as an administrator): tailscale serve --bg --tcp={port} "
-              f"tcp://127.0.0.1:{port}")
     else:
         print_proxy_help(shared)
 
@@ -368,8 +374,10 @@ def https_check_line(shared: dict) -> str:
         return "not run (Izmir has not started yet: restart the gateway)"
     # On its own thread, so it works whether or not the caller already runs an event loop.
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        passphrase = load_passphrase()
+        token = crypto.api_token(passphrase[1]) if passphrase else ""
         problem = pool.submit(asyncio.run, crypto.https_self_check(shared["host"], shared["port"], cert,
-                                                                    timeout=3.0)).result()
+                                                                    timeout=3.0, token=token)).result()
     if problem is None:
         return "passed"
     if problem.startswith("nothing answers"):
@@ -381,9 +389,7 @@ def print_proxy_help(shared: dict) -> None:
     """How to put an HTTPS proxy (Cloudflare Tunnel or another) in front of Izmir, with this setup's values."""
     port, cert = shared["port"], deployment_dir() / "tls.pem"
     host = shared.get("app_address", "").rsplit(":", 1)[0] or "<your host name>"
-    print("The proxy holds a public certificate for your host name and forwards to Izmir on this machine. It checks")
-    print(f"Izmir's own certificate ({cert}, name 'izmir'), so that hop stays verified too.")
-    print("  Cloudflare Tunnel (cloudflared on this machine), in its config.yml:")
+    print("The proxy forwards to Izmir here and checks Izmir's certificate. Cloudflare Tunnel, in its config.yml:")
     print("    ingress:")
     print(f"      - hostname: {host}")
     print(f"        service: https://127.0.0.1:{port}")
@@ -391,7 +397,7 @@ def print_proxy_help(shared: dict) -> None:
     print("          originServerName: izmir")
     print(f"          caPool: {cert}")
     print("      - service: http_status:404")
-    print(f"  Other proxies (Caddy, nginx): forward to https://127.0.0.1:{port}, trusting that certificate.")
+    print(f"Other proxies (Caddy, nginx): forward to https://127.0.0.1:{port}, trusting {cert}.")
 
 
 def with_port(address: str, port: int) -> str:
@@ -413,6 +419,27 @@ def _prompt(question: str, default: str = "") -> str:
     return answer or default
 
 
+def _secret(question: str) -> str:
+    """A hidden answer from the terminal (setup cancelled on EOF)."""
+    try:
+        return getpass.getpass(f"{question}: ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        raise SystemExit("izmir: cancelled")
+
+
+def ask_passphrase() -> str:
+    """A new pairing passphrase, typed twice (hidden); at least PASSPHRASE_MIN characters."""
+    while True:
+        first = _secret("New passphrase")
+        if len(first.strip()) < crypto.PASSPHRASE_MIN:
+            print(f"  Use at least {crypto.PASSPHRASE_MIN} characters; longer is stronger.")
+        elif _secret("Again") != first:
+            print("  They differ; try again.")
+        else:
+            return first
+
+
 def interactive_setup_all() -> None:
     """`hermes izmir setup` with no arguments: the shared settings once, then which profiles to serve."""
     from hermes_cli.gateway_setup_wizard import save_env_values
@@ -420,38 +447,21 @@ def interactive_setup_all() -> None:
     shared = load_shared_config()
     port = (shared or {}).get("port", DEFAULT_PORT)
     current = route_of(shared)  # asked on every run; Enter keeps it
-    if shared:
-        print(f"Izmir listens on {shared['host']}:{shared['port']} (change the port with --port).\n")
-    print("How will your phone reach this Hermes?")
-    print("  1) Through a forwarder, which passes the phone's traffic to Izmir here:")
-    print("     - `tailscale serve` on this machine (only your tailnet reaches Izmir, not the LAN), or")
-    print("     - an SSH tunnel on another computer (Hermes in a VM: the tunnel runs on the VM's host).")
-    print("     Izmir accepts connections from this machine only.")
-    print("  2) Directly: the phone dials this machine's LAN IP")
-    print(f"     Izmir accepts connections on all of this machine's networks at port {port}. Also for Hermes in a VM")
-    print("     or a container whose port the host forwards (Docker -p): the phone then dials the host.")
-    print("  3) Through Cloudflare Tunnel or another HTTPS proxy, at a public host name")
-    print("     Izmir accepts connections from this machine only; the proxy forwards to it.")
-    print("  Examples for each case, Docker included: the Izmir setup docs.")
+    print("How does your phone reach this Hermes?")
+    print("  1) Through Tailscale (`tailscale serve`) or an SSH tunnel")
+    print("  2) Directly, at this machine's LAN IP (also a VM or container port forwarded by the host)")
+    print("  3) Through Cloudflare Tunnel or another HTTPS proxy")
     if in_container():
         print(CONTAINER_HINT)
-    print("How apps trust the server:")
-    print(f"  1, 2: {PINNED}")
-    print(f"  3:    {PUBLIC}")
-    while (route := _prompt("Choose 1, 2 or 3", current)) not in ("1", "2", "3"):
+    while (route := _prompt("Choose 1, 2 or 3 (details: the setup docs)", current)) not in ("1", "2", "3"):
         print("  Answer 1, 2 or 3.")
     host = "0.0.0.0" if route == "2" else DEFAULT_HOST
+    print(f"  Apps trust {PUBLIC if route == '3' else PINNED}.")
     if shared and route != current and "3" in (route, current):
         print("  Switching to or from the proxy route: apps paired before must pair again.")
-    print("\nThe address your phone dials, as host:port. It goes into the pairing QR; leave empty to type it in the app.")
-    if route == "2":
-        print(f"  This machine's LAN IP (e.g. 192.168.1.20:{port}); for a forwarded VM or container port, the host's.")
-        print(f"  For the internet: its public IP or host name, with port {port} forwarded to it by your router.")
-    elif route == "1":
-        print(f"  SSH tunnel: the IP of the computer running it and the tunnel's port (e.g. 192.168.1.30:{port}).")
-        print(f"  tailscale serve: this machine's Tailscale name (e.g. my-hermes:{port}).")
-    else:
-        print("  The proxy's public host name; the port is 443 unless the proxy uses another (e.g. izmir.example.com).")
+    example = {"1": f"my-hermes:{port} (Tailscale name) or the tunnel computer's IP",
+               "2": f"192.168.1.20:{port}", "3": "izmir.example.com"}[route]
+    print(f"\nThe address your phone dials goes into the QR (e.g. {example}); empty: type it in the app.")
     saved = (shared or {}).get("app_address", "")
     suggested = saved if saved and route == current else (f"{lan_ip()}:{port}" if route == "2" and lan_ip() else "")
     while True:
@@ -463,8 +473,19 @@ def interactive_setup_all() -> None:
         if _prompt("Use it anyway? (y/n)", "n").lower().startswith("y"):
             break
     shared = settle_shared(host, None, lambda q: True, app_address, route == "3")
-    print()
     print_route_help(route, shared)
+    print(f"\nPairing passphrase (optional). {PASSPHRASE_HELP}")
+    if load_passphrase():
+        answer = _prompt("A passphrase is set. Keep, change or remove it? (k/c/r)", "k").lower()
+        if answer.startswith("c"):
+            save_passphrase(ask_passphrase())
+            print("  ✓ Passphrase changed (phones already paired are not affected).")
+        elif answer.startswith("r"):
+            save_passphrase(None)
+            print("  ✓ Passphrase removed.")
+    elif _prompt("Add one? (y/n)", "n").lower().startswith("y"):
+        save_passphrase(ask_passphrase())
+        print("  ✓ Passphrase set.")
     profiles = _profiles()
     print("\nProfiles of this Hermes:")
     for i, (name, on) in enumerate(profiles, 1):
@@ -546,9 +567,19 @@ def handle(args: argparse.Namespace) -> None:
             if shared:
                 print("Apps trust:       " + (PUBLIC if shared["tls_proxy"] else PINNED))
                 print("HTTPS self-check: " + https_check_line(shared))
+            print("Passphrase:       " + ("set" if load_passphrase() else f"none (add one: {_cmd()} passphrase)"))
             print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")
             if messaging_missing():
                 print(MESSAGING_HINT)
+        return
+    if args.izmir_cmd == "passphrase":
+        if getattr(args, "remove", False):
+            save_passphrase(None)
+            print("Pairing passphrase removed: phones pair with the QR alone.")
+            return
+        print(PASSPHRASE_HELP)
+        save_passphrase(ask_passphrase())
+        print("Pairing passphrase set. Phones already paired are not affected.")
         return
     store = devices_store()  # devices, codes and keys are shared by all profiles of this Hermes
     try:

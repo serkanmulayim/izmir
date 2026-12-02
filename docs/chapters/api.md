@@ -28,7 +28,9 @@
 ## 2. Endpoints
 
 "Signed" requests carry the signature headers and get a signed response
-([signed requests](encryption-and-pairing-protocol.md#6-signed-requests-and-responses)).
+([signed requests](encryption-and-pairing-protocol.md#6-signed-requests-and-responses)). When Izmir has a pairing
+passphrase, the unsigned ones also need `X-Izmir-Token` ([passphrase](encryption-and-pairing-protocol.md#passphrase));
+a paired app signs `health` instead.
 
 | Request | Signed | Body / query | Response |
 |---|---|---|---|
@@ -138,7 +140,7 @@ HTTPS proxy that limits request time ([proxy route](setup.md#2-setup); Cloudflar
 ## 6. Errors and limits
 
 Errors: HTTP status plus `{"error": {"code", "message"}}`. Codes: `unauthorized` / `bad_signature` / `bad_time` /
-`replayed` (401), `bad_code` / `not_allowed` (403), `unknown_profile` / `not_found` (404), `card_closed` /
+`replayed` (401), `bad_code` / `bad_passphrase` / `passphrase_required` / `not_allowed` (403), `unknown_profile` / `not_found` (404), `card_closed` /
 `exists` (409), `deleted` (410), `too_big` (413), `app_outdated` / `server_outdated` / `bad_protocol` (426),
 `rate_limited` (429); 400: `bad_pairing`, `bad_enc`, `bad_type`, `bad_value`, `bad_id`, `bad_text`, `bad_title`,
 `bad_file`, `bad_query`, `bad_request`, `empty`.

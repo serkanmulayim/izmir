@@ -12,7 +12,7 @@
 ```
 # install and set up: once, in the main profile
 hermes plugins install serkanmulayim/izmir     # answer y to "Enable 'izmir' now?"
-hermes izmir setup                             # the route, the phone's address, the profiles (section 2)
+hermes izmir setup                             # route, phone's address, passphrase, profiles (section 2)
 hermes gateway restart                         # also restarts the gateway's other platforms
 hermes izmir pair                              # QR for your app: one use, 5 minutes
 
@@ -20,6 +20,7 @@ hermes izmir pair                              # QR for your app: one use, 5 min
 hermes izmir status                            # shared settings, this profile on/off, a live HTTPS self-check
 hermes izmir devices                           # paired phones
 hermes izmir revoke <id>                       # lock a phone out now; also starts a new encryption key
+hermes izmir passphrase [--remove]             # set, change or remove the pairing passphrase
 hermes izmir rotate-keys                       # new encryption key for new messages
 hermes izmir disable <profile>                 # stop serving one profile
 hermes plugins update izmir                    # update for every profile, then: hermes gateway restart
@@ -36,8 +37,8 @@ hermes plugins remove izmir
 
 ## 2. Setup
 
-`hermes izmir setup` asks for the **route**, the **address** your phone dials (it goes into the pairing QR), and
-the **profiles** to serve. Find how your phone reaches Hermes:
+`hermes izmir setup` asks for the **route**, the **address** your phone dials (it goes into the pairing QR), an
+optional **pairing passphrase**, and the **profiles** to serve. Find how your phone reaches Hermes:
 
 | How the phone reaches Hermes | Route | Address | Also needed |
 |---|---|---|---|
@@ -67,7 +68,8 @@ choose how to trust the server when they pair, so switching to or from route 3 m
 
 `hermes izmir pair` prints a QR and the same content as text (`izmir1.…`). Scan it in the app, or paste the text.
 One QR covers every served profile; it works once, for 5 minutes. Each phone pairs with its own QR and can be
-revoked on its own. The handshake: [pairing](encryption-and-pairing-protocol.md#4-pairing).
+revoked on its own. With a pairing passphrase, type it in the app too; longer is stronger (four or more random
+words). The handshake: [pairing](encryption-and-pairing-protocol.md#4-pairing).
 
 ## 4. Removing Izmir
 

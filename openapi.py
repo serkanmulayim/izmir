@@ -23,7 +23,8 @@ class Route(NamedTuple):
 
 
 ROUTES: tuple[Route, ...] = (
-    Route("GET", "/v1/health", "health", False, "Izmir's version and the protocols it serves", None, "Health"),
+    Route("GET", "/v1/health", "health", False, "Izmir's version and the protocols it serves", None, "Health",
+          (403,)),
     Route("POST", "/v1/pair", "pair", False, "Pairing handshake (sealed boxes; see the encryption and pairing "
           "protocol)", "PairBoxes", "PairBoxes", (400, 403, 429)),
     Route("GET", "/v1/profiles", "list_profiles", True, "Profiles this Hermes serves", None, "Profiles"),
@@ -122,6 +123,10 @@ _PARAMS: dict[str, Any] = {
     "Signature": {"name": "X-Izmir-Signature", "in": "header", "required": True, "schema": _STR,
                   "description": "ECDSA P-256/SHA-256 (DER, base64url) by the device's signing key over "
                                  "izmir/v1|req|METHOD|path?query|time|nonce|body hash"},
+    "Token": {"name": "X-Izmir-Token", "in": "header", "required": False, "schema": _STR,
+              "description": "Only when Izmir has a pairing passphrase: base64url of HKDF(passphrase key, "
+                             "\"api-token\"). Without it, 403 passphrase_required. Health may instead be signed "
+                             "by a paired device, like the signed calls"},
     "profile": {"name": "profile", "in": "path", "required": True, "schema": _STR,
                 "description": "profile id (default = the main profile)"},
     "item_id": {"name": "item_id", "in": "path", "required": True,
@@ -154,6 +159,8 @@ def _operation(route: Route) -> dict[str, Any]:
     params = [{"$ref": "#/components/parameters/Protocol"}] if route.path != "/v1/health" else []
     if route.signed:
         params += [{"$ref": f"#/components/parameters/{n}"} for n in ("Device", "Time", "Nonce", "Signature")]
+    else:
+        params.append({"$ref": "#/components/parameters/Token"})
     for name in ("profile", "item_id"):
         if "{" + name + "}" in route.path:
             params.append({"$ref": f"#/components/parameters/{name}"})
