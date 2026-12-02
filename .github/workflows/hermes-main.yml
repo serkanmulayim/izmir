@@ -1,0 +1,25 @@
+# Izmir's tests against the newest hermes-agent (main), weekly and on every push: warns early about Hermes changes.
+# Informational: the README badge follows tests.yml (the pinned Hermes) only.
+name: Tests on latest Hermes
+
+on:
+  push:
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the tests against hermes-agent main
+        env:
+          HERMES_AGENT_REF: main
+        run: tests/run.sh

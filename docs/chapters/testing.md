@@ -15,6 +15,8 @@ tests/run.sh
 ```
 
 Expected: a summary line with `0 failed`. The same command runs on GitHub for every push (the badge in the README).
+A second GitHub check runs it against the newest hermes-agent (`HERMES_AGENT_REF=main tests/run.sh`), weekly
+and on every push, to show early when a Hermes change affects Izmir.
 
 ## 2. What the command does
 

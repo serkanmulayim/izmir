@@ -4,11 +4,13 @@
 #
 #   tests/run.sh                                  # uses $HERMES_AGENT_DIR, ../hermes-agent, or downloads it
 #   HERMES_AGENT_DIR=/path/to/hermes-agent tests/run.sh
+#   HERMES_AGENT_REF=main tests/run.sh            # download another branch or commit instead of the pin
 set -euo pipefail
 
 IZMIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PIN="$(tr -d '[:space:]' < "$IZMIR/tests/hermes-agent.pin")"
 REPO="https://github.com/NousResearch/hermes-agent.git"
+REF="${HERMES_AGENT_REF:-$PIN}"  # what a download fetches: the pin unless asked otherwise
 
 # Pick the hermes-agent checkout: an explicit one, a sibling one, or a pinned download inside this repo.
 if [ -n "${HERMES_AGENT_DIR:-}" ]; then
@@ -18,11 +20,11 @@ elif [ -d "$IZMIR/../hermes-agent/hermes_cli" ]; then
 else
     AGENT="$IZMIR/.hermes-agent"
 fi
-# Download the pinned commit when the chosen folder has no checkout yet (an existing folder is never replaced).
+# Download when the chosen folder has no checkout yet (an existing folder is never replaced).
 if [ ! -e "$AGENT" ] || { [ -d "$AGENT" ] && [ -z "$(ls -A "$AGENT")" ]; }; then
-    echo "Downloading hermes-agent at the pinned commit ${PIN:0:12} into $AGENT ..."
+    echo "Downloading hermes-agent at ${REF:0:12} into $AGENT ..."
     git init -q "$AGENT"
-    git -C "$AGENT" fetch -q --depth 1 "$REPO" "$PIN"
+    git -C "$AGENT" fetch -q --depth 1 "$REPO" "$REF"
     git -C "$AGENT" checkout -q FETCH_HEAD
 fi
 [ -d "$AGENT/hermes_cli" ] || { echo "Not a hermes-agent checkout: $AGENT" >&2; exit 1; }
