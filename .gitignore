@@ -8,3 +8,6 @@ __pycache__/
 CLAUDE.md
 
 personal_garbage/
+
+# Downloaded by tests/run.sh.
+.hermes-agent/

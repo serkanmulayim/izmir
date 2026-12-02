@@ -1,5 +1,7 @@
 # Izmir
 
+[![Tests](https://github.com/serkanmulayim/izmir/actions/workflows/tests.yml/badge.svg)](https://github.com/serkanmulayim/izmir/actions/workflows/tests.yml)
+
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) platform plugin that serves chat apps directly from
 the Hermes gateway, with no backend in between. Any app that speaks the protocol can use it;
 [Purpie](https://github.com/serkanmulayim/purpie) (Android) is the first.
@@ -32,7 +34,7 @@ hermes izmir pair                              # QR for your app (one use, 5 min
 ```
 
 Docs: [setup](docs/chapters/setup.md), [encryption and pairing protocol](docs/chapters/encryption-and-pairing-protocol.md),
-[API](docs/chapters/api.md), [security](docs/chapters/security.md).
+[API](docs/chapters/api.md), [security](docs/chapters/security.md), [testing](docs/chapters/testing.md).
 
 ## License
 

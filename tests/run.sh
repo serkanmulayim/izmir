@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Runs Izmir's tests inside Hermes: finds or downloads hermes-agent at the pinned commit, prepares its test
+# environment, then runs tests/test_izmir.py with Hermes's own test runner.
+#
+#   tests/run.sh                                  # uses $HERMES_AGENT_DIR, ../hermes-agent, or downloads it
+#   HERMES_AGENT_DIR=/path/to/hermes-agent tests/run.sh
+set -euo pipefail
+
+IZMIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PIN="$(tr -d '[:space:]' < "$IZMIR/tests/hermes-agent.pin")"
+REPO="https://github.com/NousResearch/hermes-agent.git"
+
+# Pick the hermes-agent checkout: an explicit one, a sibling one, or a pinned download inside this repo.
+if [ -n "${HERMES_AGENT_DIR:-}" ]; then
+    AGENT="$HERMES_AGENT_DIR"
+elif [ -d "$IZMIR/../hermes-agent/hermes_cli" ]; then
+    AGENT="$(cd "$IZMIR/../hermes-agent" && pwd)"
+else
+    AGENT="$IZMIR/.hermes-agent"
+fi
+# Download the pinned commit when the chosen folder has no checkout yet (an existing folder is never replaced).
+if [ ! -e "$AGENT" ] || { [ -d "$AGENT" ] && [ -z "$(ls -A "$AGENT")" ]; }; then
+    echo "Downloading hermes-agent at the pinned commit ${PIN:0:12} into $AGENT ..."
+    git init -q "$AGENT"
+    git -C "$AGENT" fetch -q --depth 1 "$REPO" "$PIN"
+    git -C "$AGENT" checkout -q FETCH_HEAD
+fi
+[ -d "$AGENT/hermes_cli" ] || { echo "Not a hermes-agent checkout: $AGENT" >&2; exit 1; }
+
+# A checkout at another commit may still work; say so, since the pin is what the tests were run against.
+HEAD="$(git -C "$AGENT" rev-parse HEAD 2>/dev/null || echo unknown)"
+if [ "$HEAD" != "$PIN" ]; then
+    echo "Note: hermes-agent is at ${HEAD:0:12}; Izmir's tests are pinned to ${PIN:0:12}."
+fi
+
+cd "$AGENT"
+# Prepare (or refresh) Hermes's isolated test environment; quick when it is already current.
+./setup-hermes.sh --runtime-only --test-environment
+# No model is called, so no API keys are passed to the tests.
+OPENROUTER_API_KEY="" OPENAI_API_KEY="" NOUS_API_KEY="" ANTHROPIC_API_KEY="" \
+    scripts/run_tests.sh "$IZMIR/tests/test_izmir.py"
