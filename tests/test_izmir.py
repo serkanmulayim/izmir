@@ -1079,12 +1079,80 @@ def test_https_proxy_route(env, monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda q: next(answers))
     cli.interactive_setup_all()
     assert store.load_shared_config()["tls_proxy"] is True
-    answers = iter(["1", "192.168.1.30:8790", ""])
+    monkeypatch.setattr(cli, "this_machine", lambda host: [])  # 192.168.1.30 is another computer (the tunnel)
+    answers = iter(["2", "192.168.1.30:8790", ""])
     cli.interactive_setup_all()
     out = capsys.readouterr().out
     assert "must pair again" in out
     assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8790, "app_address": "192.168.1.30:8790",
                                           "tls_proxy": False}
+
+
+def test_setup_routes(env, monkeypatch, capsys):
+    """The three routes: where Izmir listens, the suggested address, how apps trust it, and the address check."""
+    _, manager, _tmp = env
+    from importlib import import_module
+    package = manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0]
+    store, cli = (import_module(f"{package}.{m}") for m in ("store", "cli"))
+    monkeypatch.setattr(cli, "_profiles", lambda: [("default", True)])
+    monkeypatch.setattr(cli, "lan_ip", lambda: "192.168.1.20")
+    # This machine: LAN 192.168.1.20 and Tailscale 100.101.1.2 (my-mac-mini); 192.168.1.30 is another computer.
+    known = {"192.168.1.20": ["192.168.1.20"], "my-mac-mini": ["100.101.1.2"], "192.168.1.30": [], "offline": None}
+    monkeypatch.setattr(cli, "this_machine", lambda host: known[host])
+
+    def run(*answers):
+        """Interactive setup with these answers; returns what it printed and the saved settings."""
+        feed = iter(answers)
+        monkeypatch.setattr("builtins.input", lambda q: next(feed))
+        cli.interactive_setup_all()
+        return capsys.readouterr().out, store.load_shared_config()
+
+    capsys.readouterr()
+    # 1) Directly: all interfaces, this machine's LAN IP suggested (Enter takes it), certificate pinning.
+    out, shared = run("1", "", "")
+    assert shared == {"host": "0.0.0.0", "port": 8790, "app_address": "192.168.1.20:8790", "tls_proxy": False}
+    assert "certificate pinning" in out and "all of this machine's networks" in out and "Note:" not in out
+    out, shared = run("", "", "")  # a re-run keeps route and address
+    assert shared["host"] == "0.0.0.0" and shared["app_address"] == "192.168.1.20:8790"
+    # 1) with another computer's address: a note, then the address is asked again.
+    out, shared = run("1", "192.168.1.30:8790", "n", "192.168.1.20:8790", "")
+    assert "192.168.1.30 is not this machine's address" in out and shared["app_address"] == "192.168.1.20:8790"
+    # 1) with this machine's Tailscale name: fine; no `tailscale serve` for this port.
+    out, shared = run("1", "my-mac-mini:8790", "")
+    assert "Note:" not in out and "don't also run" in out and shared["host"] == "0.0.0.0"
+    # 2) Through a forwarder, with this machine's LAN IP: a note (phones can't reach 127.0.0.1); kept on request.
+    out, shared = run("2", "192.168.1.20:8790", "y", "")
+    assert "this machine's own address" in out and shared["host"] == "127.0.0.1"
+    # 2) with this machine's Tailscale name (tailscale serve) or the tunnel computer: no note, both commands shown.
+    for address in ("my-mac-mini:8790", "192.168.1.30:8790"):
+        out, shared = run("2", address, "")
+        assert "Note:" not in out and shared == {"host": "127.0.0.1", "port": 8790, "app_address": address,
+                                                 "tls_proxy": False}
+        assert "tailscale serve --bg --tcp=8790" in out and "ssh -N -g -L 8790:127.0.0.1:8790" in out
+    # An address that can't be resolved now is not judged.
+    out, shared = run("1", "offline:8790", "")
+    assert "Note:" not in out and shared["app_address"] == "offline:8790"
+    # 3) HTTPS proxy: 127.0.0.1, port 443 added, public certificate, re-pairing said.
+    out, shared = run("3", "izmir.example.com", "")
+    assert shared == {"host": "127.0.0.1", "port": 8790, "app_address": "izmir.example.com:443", "tls_proxy": True}
+    assert "public certificate authorities" in out and "must pair again" in out and "originServerName" in out
+
+
+def test_address_helpers_on_this_machine():
+    """The real checks behind the address note: what belongs to this machine, and its LAN IP."""
+    source = (Path(__file__).resolve().parents[1] / "cli.py").read_text()
+    namespace: dict = {}
+    # Only the helpers (they use the standard library), not the plugin's relative imports.
+    helpers = source[source.index("def lan_ip()"):source.index("def print_route_help(")]
+    exec("import ipaddress, socket\nfrom typing import Optional\n"
+         "TAILNET = ipaddress.ip_network('100.64.0.0/10')\n" + helpers, namespace)
+    assert namespace["this_machine"]("127.0.0.1") == ["127.0.0.1"]
+    assert namespace["this_machine"]("192.0.2.1") == []  # a documentation address: never a machine's own
+    assert namespace["this_machine"]("no-such-host.invalid") is None
+    ip = namespace["lan_ip"]()
+    assert ip == "" or (namespace["this_machine"](ip) == [ip] and not ip.startswith("127."))
+    assert namespace["address_warning"]("3", "izmir.example.com:443") is None
+    assert namespace["address_warning"]("1", "192.0.2.1:8790").startswith("192.0.2.1 is not this machine's")
 
 
 def test_crypto_vectors():

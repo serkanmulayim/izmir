@@ -20,37 +20,93 @@ hermes gateway restart
 ```
 
 `setup` asks (Enter keeps the value in brackets):
-1. **How the phone reaches this Hermes** ([routes](#2-routes)), on every run (Enter keeps the current one).
-2. **Address for your phone** (`host:port`); it goes into the pairing QR.
+1. **How the phone reaches this Hermes**: directly, through a forwarder, or through an HTTPS proxy
+   ([routes](#2-routes)). Asked on every run.
+2. **Address for your phone** (`host:port`); it goes into the pairing QR. For a direct route, this machine's LAN
+   IP is suggested. `setup` adds a note when the address does not fit the route.
 3. **Profiles to serve** and each one's name in the app. Every served profile keeps its own chats.
 
 Izmir uses only libraries that come with Hermes. If Hermes's messaging extra is missing, `setup` says so and
 shows the command: `hermes pm install --extra messaging`.
 
 Without questions (scripts): `hermes izmir setup [<profile>] --app-address <host:port> [--name <name>]
-[--host <address>] [--port <port>] [--tls-proxy | --no-tls-proxy] [--yes]`.
+[--host <address>] [--port <port>] [--tls-proxy | --no-tls-proxy] [--yes]`; examples per route are in
+[routes](#2-routes).
 
 ## 2. Routes
 
-One listener per Hermes, shared by all profiles. Izmir serves HTTPS only, with its own certificate; apps trust
-exactly that certificate ([security](security.md)), except on the HTTPS proxy route. Two settings decide the
-route: where Izmir **listens**, and the **address the phone dials** (it goes into the QR).
+One listener per Hermes, shared by all profiles. A route decides three things: where Izmir **listens**, the
+**address the phone dials** (it goes into the QR), and **how the app trusts** the server.
 
-| Route | When | Izmir listens on | Also needed | Phone dials |
-|---|---|---|---|---|
-| SSH tunnel | Hermes in a VM or on a server the phone cannot reach | this machine only (`127.0.0.1`, default) | on a computer the phone can reach: `ssh -N -g -L 8790:127.0.0.1:8790 <user>@<hermes machine>` | that computer's IP and port, e.g. `192.168.1.30:8790` |
-| Tailscale | the phone is on your tailnet | this machine only (`127.0.0.1`, default) | on the Hermes machine: `tailscale serve --bg --tcp=8790 tcp://127.0.0.1:8790` (as an administrator) | the Tailscale name, e.g. `my-hermes:8790` |
-| Direct | the phone can reach the Hermes machine itself | every network of this machine | for the internet: a forwarded port | the machine's LAN IP (`192.168.1.20:8790`), or its public IP or host name |
-| HTTPS proxy | a public host name, reachable from anywhere (Cloudflare Tunnel, Caddy, nginx) | this machine only (`127.0.0.1`, default) | the proxy, forwarding to Izmir ([below](#https-proxy-cloudflare-tunnel)) | the host name, e.g. `izmir.example.com:443` |
+| Route | When | Izmir listens on | Phone dials | Also needed | App trusts |
+|---|---|---|---|---|---|
+| **1. Directly** | Hermes runs on a computer the phone can reach, e.g. a Mac mini at home | all of this machine's networks | this machine's LAN IP or Tailscale name | for the internet: a port forwarded by the router | certificate pinning |
+| **2. Through a forwarder** | Hermes in a VM or on a server; or Tailscale for your tailnet only | this machine only (`127.0.0.1`) | the forwarder | an SSH tunnel on another computer, or `tailscale serve` on this machine | certificate pinning |
+| **3. Through an HTTPS proxy** | a public host name, reachable from anywhere (Cloudflare Tunnel, Caddy, nginx) | this machine only (`127.0.0.1`) | the host name, port 443 | the proxy, forwarding to Izmir | public certificate |
 
-`-g` lets other devices (the phone) use the tunnel; without it, only the tunnel computer itself can.
+**How the app trusts the server.**
+- **Certificate pinning** (routes 1 and 2): Izmir makes its own HTTPS certificate. The QR carries its SHA-256
+  fingerprint, and the app accepts only that certificate. No certificate authority is involved, so nothing on the
+  way can pose as Izmir.
+- **Public certificate** (route 3): HTTPS ends at the proxy, which shows a certificate for your host name from a
+  public certificate authority. The app checks it like a browser does (authority and host name); a flag in the QR
+  tells it to. Content stays end-to-end encrypted and every request and response stays signed with keys from
+  pairing, so the proxy cannot read or forge them; it sees which calls are made, their sizes and timing.
 
-### HTTPS proxy (Cloudflare Tunnel)
+Switching to or from route 3 means apps pair again, because they choose how to trust the server when they pair.
+Switching between 1 and 2 does not.
 
-The proxy holds a publicly trusted certificate for your host name and forwards to Izmir; apps check that
-certificate instead of pinning Izmir's (a flag in the QR tells them). Content stays end-to-end encrypted and every
-request and response stays signed, so the proxy cannot read or forge them. Setup route 3 (or `--tls-proxy`)
-prints this, with your values. For Cloudflare Tunnel, `cloudflared` on the Hermes machine, in its `config.yml`:
+**All of this machine's networks** (route 1) means every network interface: Ethernet, Wi-Fi, Tailscale or another
+VPN, each with its own address, including one that comes up after Hermes starts (Wi-Fi after a reboot). Anyone
+who can reach one of these addresses can connect; only paired apps get past `health` and `pair`.
+
+**Tailscale fits two routes; pick one.** Route 1 is the simplest: phones on your tailnet use this machine's
+Tailscale name, and devices on the LAN can reach Izmir too. Route 2 with `tailscale serve` keeps Izmir to your
+tailnet only. Don't run `tailscale serve` on Izmir's port with route 1: both would claim it.
+
+### Examples
+
+**Mac mini at home, phone on the same Wi-Fi** (route 1). Give the Mac mini a fixed IP in the router (a DHCP
+reservation), so the address in the QR stays valid.
+
+```
+Choose 1, 2 or 3 [1]: ⏎
+Address for your phone (host:port) [192.168.1.20:8790]: ⏎
+```
+
+**Mac mini, phone anywhere through Tailscale** (route 1). Tailscale runs on the Mac mini and on the phone.
+
+```
+Choose 1, 2 or 3 [1]: ⏎
+Address for your phone (host:port) [192.168.1.20:8790]: my-mac-mini:8790
+```
+
+**Tailscale only, not the LAN** (route 2), then once on the Hermes machine, as an administrator:
+`tailscale serve --bg --tcp=8790 tcp://127.0.0.1:8790`.
+
+```
+Choose 1, 2 or 3 [1]: 2
+Address for your phone (host:port): my-mac-mini:8790
+```
+
+**Hermes in a VM** (route 2). The computer that hosts the VM (here `192.168.1.30`) runs the tunnel and keeps it
+running: `ssh -N -g -L 8790:127.0.0.1:8790 <user>@<vm>`. `-g` lets the phone use the tunnel; without it, only that
+computer can.
+
+```
+Choose 1, 2 or 3 [1]: 2
+Address for your phone (host:port): 192.168.1.30:8790
+```
+
+**Cloudflare Tunnel** (route 3). Needs a domain on Cloudflare.
+
+```
+Choose 1, 2 or 3 [1]: 3
+Address for your phone (host:port): izmir.example.com
+```
+
+`setup` then prints the `cloudflared` configuration with your values: `cloudflared` runs on the Hermes machine,
+in its `config.yml`:
 
 ```
 ingress:
@@ -62,12 +118,20 @@ ingress:
   - service: http_status:404
 ```
 
+- The hop from Cloudflare to Izmir stays verified: `cloudflared` checks Izmir's own certificate.
 - Other proxies (Caddy, nginx): forward to `https://127.0.0.1:8790`, trusting `tls.pem` for the name `izmir`.
-- Switching to or from this route: apps paired before pair again (they choose how to trust the server at pairing).
 - Cloudflare ends a request after about 120 seconds; apps keep their [sync](api.md#4-sync) waits shorter.
 - Quick test without a domain: `cloudflared tunnel --url https://127.0.0.1:8790 --origin-server-name izmir
   --origin-ca-pool ~/.hermes/plugin-data/izmir/tls.pem` prints a temporary `*.trycloudflare.com` address, which
   changes on every start (set it with `--app-address <name>:443`).
+
+**Without questions** (scripts), per route:
+
+| Route | Command |
+|---|---|
+| 1 | `hermes izmir setup --host 0.0.0.0 --app-address 192.168.1.20:8790 --yes` |
+| 2 | `hermes izmir setup --host 127.0.0.1 --app-address 192.168.1.30:8790 --yes` |
+| 3 | `hermes izmir setup --host 127.0.0.1 --tls-proxy --app-address izmir.example.com:443 --yes` |
 
 ## 3. Pair a phone
 

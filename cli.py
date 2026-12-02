@@ -12,9 +12,11 @@ profile; each profile keeps its own chats in its own ``plugin-data/izmir``.
 import argparse
 import asyncio
 import concurrent.futures
+import ipaddress
 import re
 import importlib.util
 import os
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -27,6 +29,9 @@ from .store import (PAIR_CODE_TTL_S, Store, deployment_dir, devices_store, load_
 DEFAULT_PORT = 8790  # same default as the adapter
 DEFAULT_HOST = "127.0.0.1"  # loopback only; a tunnel or proxy exposes it
 LOOPBACK = ("127.0.0.1", "localhost", "::1")  # addresses that stay on this machine
+TAILNET = ipaddress.ip_network("100.64.0.0/10")  # the address range Tailscale gives machines
+PINNED = "Izmir's own certificate (certificate pinning: only the one whose fingerprint is in the QR)"
+PUBLIC = "the proxy's public certificate (checked against public certificate authorities and the host name)"
 PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")  # Hermes's rule for profile names (skips e.g. .deleted)
 
 
@@ -275,6 +280,78 @@ def choose_profiles(answer: str, names: list[str]) -> "Optional[set[str]]":
     return chosen
 
 
+def lan_ip() -> str:
+    """This machine's address on its default network (e.g. 192.168.1.20), or "" when it has none."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # no packet is sent: this only picks the outgoing interface
+            ip = s.getsockname()[0]
+    except OSError:
+        return ""
+    return "" if ip.startswith("127.") or ip == "0.0.0.0" else ip
+
+
+def this_machine(host: str) -> "Optional[list[str]]":
+    """The IPv4 addresses ``host`` resolves to that belong to this machine ([] when none do), or None when it
+    cannot be resolved now. An address belongs to this machine when a socket can be bound to it."""
+    try:
+        ips = {info[4][0] for info in socket.getaddrinfo(host, None, socket.AF_INET)}
+    except (OSError, UnicodeError):
+        return None
+    mine = []
+    for ip in sorted(ips):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((ip, 0))
+            mine.append(ip)
+        except OSError:
+            pass
+    return mine
+
+
+def address_warning(route: str, address: str) -> Optional[str]:
+    """A warning when the phone's address does not fit the chosen route, or None (also when it can't be told)."""
+    host = address.rsplit(":", 1)[0].strip("[]")
+    if not host or route == "3":
+        return None
+    mine = this_machine(host)
+    if mine is None:
+        return None
+    if route == "1" and not mine:
+        return (f"{host} is not this machine's address. Keep it if your router forwards that address's port here;"
+                " if another computer forwards to this one (a tunnel), choose 2.")
+    if route == "2" and any(not ip.startswith("127.") and ipaddress.ip_address(ip) not in TAILNET for ip in mine):
+        return (f"{host} is this machine's own address, but with 2 Izmir accepts connections from this machine "
+                "only, so phones can't reach it there. For phones on this network, choose 1.")
+    return None
+
+
+def print_route_help(route: str, shared: dict) -> None:
+    """What else is needed for the chosen route, with this setup's values."""
+    port = shared["port"]
+    if route == "1":
+        print(f"Izmir accepts connections on all of this machine's networks (Ethernet, Wi-Fi, VPN) at port {port}.")
+        print("With Tailscale, phones on your tailnet use this machine's Tailscale name; don't also run")
+        print("`tailscale serve` for this port.")
+    elif route == "2":
+        print(f"Izmir accepts connections from this machine only (127.0.0.1:{port}). Start one forwarder:")
+        print(f"  SSH tunnel, on a computer the phone can reach: ssh -N -g -L {port}:127.0.0.1:{port} "
+              "<user>@<this machine>")
+        print(f"  Tailscale, on this machine (as an administrator): tailscale serve --bg --tcp={port} "
+              f"tcp://127.0.0.1:{port}")
+    else:
+        print_proxy_help(shared)
+
+
+def route_of(shared: Optional[dict]) -> str:
+    """The setup route of saved settings: 1 direct, 2 through a forwarder, 3 HTTPS proxy (1 when none saved)."""
+    if shared is None:
+        return "1"
+    if shared["tls_proxy"]:
+        return "3"
+    return "2" if shared["host"] in LOOPBACK else "1"
+
+
 def https_check_line(shared: dict) -> str:
     """The live HTTPS self-check against the running listener, as one line for `status`."""
     cert = deployment_dir() / "tls.pem"
@@ -333,43 +410,48 @@ def interactive_setup_all() -> None:
     print("Izmir setup. Enter keeps the value in brackets.\n")
     shared = load_shared_config()
     port = (shared or {}).get("port", DEFAULT_PORT)
-    # The route is asked on every run; Enter keeps the current one.
-    current = "1" if shared is None or (shared["host"] in LOOPBACK and not shared["tls_proxy"]) else (
-        "3" if shared["tls_proxy"] else "2")
+    current = route_of(shared)  # asked on every run; Enter keeps it
     if shared:
         print(f"Izmir listens on {shared['host']}:{shared['port']} (change the port with --port).\n")
     print("How will your phone reach this Hermes?")
-    print("  1) Through a tunnel (recommended when Hermes runs in a VM or on a server)")
-    print("     Izmir accepts connections from this machine only. A tunnel carries the phone's traffic here:")
-    print(f"     - SSH, on a computer the phone can reach: ssh -N -g -L {port}:127.0.0.1:{port} <user>@<this machine>")
-    print(f"     - Tailscale, on this machine:            tailscale serve --bg --tcp={port} tcp://127.0.0.1:{port}")
-    print("  2) Directly")
-    print(f"     Izmir accepts connections on every network of this machine, at port {port}. The phone connects")
-    print("     to this machine itself: its LAN IP on the same Wi-Fi, or a public IP or host name with the port")
-    print("     forwarded to it.")
+    print("  1) Directly, at this machine's LAN IP or its Tailscale name")
+    print(f"     Izmir accepts connections on all of this machine's networks at port {port}. The usual choice when")
+    print("     Hermes runs on a computer at home, such as a Mac mini.")
+    print("  2) Through a forwarder: an SSH tunnel from another computer, or `tailscale serve` on this machine")
+    print("     Izmir accepts connections from this machine only; the forwarder brings the phone's traffic here.")
+    print("     For Hermes in a VM or on a server, or to allow your tailnet only (not the LAN).")
     print("  3) Through Cloudflare Tunnel or another HTTPS proxy, at a public host name")
-    print("     Izmir accepts connections from this machine only; the proxy (e.g. cloudflared on this machine)")
-    print("     forwards to it. Apps check the proxy's public certificate instead of pinning Izmir's.")
+    print("     Izmir accepts connections from this machine only; the proxy forwards to it.")
+    print("How apps trust the server:")
+    print(f"  1, 2: {PINNED}")
+    print(f"  3:    {PUBLIC}")
     while (route := _prompt("Choose 1, 2 or 3", current)) not in ("1", "2", "3"):
         print("  Answer 1, 2 or 3.")
-    host = "0.0.0.0" if route == "2" else DEFAULT_HOST
+    host = "0.0.0.0" if route == "1" else DEFAULT_HOST
     if shared and route != current and "3" in (route, current):
         print("  Switching to or from the proxy route: apps paired before must pair again.")
     print("\nThe address your phone dials, as host:port. It goes into the pairing QR; leave empty to type it in the app.")
-    if route == "2":
-        print(f"  This machine's LAN IP (e.g. 192.168.1.20:{port}), or its public IP or host name")
-        print(f"  (e.g. hermes.example.com:{port}).")
-    elif route == "3":
-        print("  The proxy's public host name; the port is 443 unless the proxy uses another (e.g. izmir.example.com).")
-    else:
+    if route == "1":
+        print(f"  This machine's LAN IP (e.g. 192.168.1.20:{port}) or its Tailscale name (e.g. my-mac-mini:{port}).")
+        print(f"  For the internet: its public IP or host name, with port {port} forwarded to it by your router.")
+    elif route == "2":
         print(f"  SSH tunnel: the IP of the computer running it and the tunnel's port (e.g. 192.168.1.30:{port}).")
-        print(f"  Tailscale: this machine's Tailscale name (e.g. my-hermes:{port}).")
-    app_address = with_port(_prompt("Address for your phone (host:port)", (shared or {}).get("app_address", "")),
-                            443 if route == "3" else port)
+        print(f"  tailscale serve: this machine's Tailscale name (e.g. my-hermes:{port}).")
+    else:
+        print("  The proxy's public host name; the port is 443 unless the proxy uses another (e.g. izmir.example.com).")
+    saved = (shared or {}).get("app_address", "")
+    suggested = saved if saved and route == current else (f"{lan_ip()}:{port}" if route == "1" and lan_ip() else "")
+    while True:
+        app_address = with_port(_prompt("Address for your phone (host:port)", suggested), 443 if route == "3" else port)
+        warning = address_warning(route, app_address)
+        if warning is None:
+            break
+        print(f"  Note: {warning}")
+        if _prompt("Use it anyway? (y/n)", "n").lower().startswith("y"):
+            break
     shared = settle_shared(host, None, lambda q: True, app_address, route == "3")
-    if route == "3":
-        print()
-        print_proxy_help(shared)
+    print()
+    print_route_help(route, shared)
     profiles = _profiles()
     print("\nProfiles of this Hermes:")
     for i, (name, on) in enumerate(profiles, 1):
@@ -434,14 +516,9 @@ def handle(args: argparse.Namespace) -> None:
                 return
             print(f"Izmir enabled for profile '{profile_id()}'. Restart the gateway: hermes gateway restart. "
                   f"Then pair: {_cmd()} pair")
-            if shared.get("tls_proxy"):
-                print_proxy_help(shared)
-            elif shared["host"] in LOOPBACK:
-                port = shared["port"]
-                print(f"Izmir listens on this machine only (127.0.0.1:{port}). To reach it from a phone, pick one:")
-                print(f"  Direct:     {_cmd()} setup --host 0.0.0.0 --yes   (LAN, or a public IP/host name)")
-                print(f"  Tailscale:  tailscale serve --bg --tcp={port} tcp://127.0.0.1:{port}   (as an administrator)")
-                print(f"  SSH tunnel: ssh -N -g -L {port}:127.0.0.1:{port} <user>@<this machine>   (on a computer the phone can reach)")
+            print_route_help(route_of(shared), shared)
+            if route_of(shared) == "2":
+                print(f"For phones on this machine's network instead: {_cmd()} setup --host 0.0.0.0 --yes")
             if not shared.get("app_address"):
                 print(f"Tip: `{_cmd()} setup --app-address <host:port>` puts the phone's address into the pairing QR.")
         elif args.izmir_cmd == "disable":
@@ -454,8 +531,7 @@ def handle(args: argparse.Namespace) -> None:
             print(f"Shared listener:  {where}")
             print(f"Address for apps: {(shared or {}).get('app_address') or '(not set; the app asks for it)'}")
             if shared:
-                print("Apps trust:       " + ("the proxy's public certificate (HTTPS proxy route)" if shared["tls_proxy"]
-                                              else "Izmir's own certificate (pinned)"))
+                print("Apps trust:       " + (PUBLIC if shared["tls_proxy"] else PINNED))
                 print("HTTPS self-check: " + https_check_line(shared))
             print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")
             if messaging_missing():

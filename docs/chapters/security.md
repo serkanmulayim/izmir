@@ -12,7 +12,7 @@ Every request travels over HTTPS, and the content inside it is encrypted a secon
 app and Izmir.
 
 - **HTTPS can end before Izmir.** Services that put Hermes on the internet, such as Cloudflare Tunnel or other
-  reverse proxies ([HTTPS proxy route](setup.md#https-proxy-cloudflare-tunnel)), terminate TLS on their own
+  reverse proxies ([HTTPS proxy route](setup.md#2-routes)), terminate TLS on their own
   servers and read the traffic there. With end-to-end encryption,
   what they see is ciphertext: messages, chat names and files stay readable only to your app and your Izmir,
   whichever route connects them.
