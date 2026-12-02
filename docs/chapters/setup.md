@@ -82,8 +82,8 @@ conversation started from it, and you can reply there:
 - `hermes send --to izmir "text"`, from scripts on the Hermes machine.
 
 They arrive in one chat per profile, "Hermes updates" (`--name` changes the title it gets when created; you can also
-rename it in the app). If you delete it, the next message creates it again. Restart the gateway after turning it on
-or off.
+rename it in the app). If you delete it, the next message creates it again. `/sethome` in another chat makes that
+chat the home chat instead. `hermes izmir home off` stops both. Restart the gateway after turning it on or off.
 
 ## 5. Removing Izmir
 

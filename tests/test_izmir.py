@@ -700,8 +700,24 @@ def test_home_chat_for_cron_and_hermes_send(env, monkeypatch, capsys):
             await adapter.disconnect()
 
     asyncio.run(flow())
+    # `/sethome` in another chat saves it in config.yaml too; `home off` clears both, so cron stops for real.
+    from gateway.config import HomeChannel, Platform, persist_home_channel
+    other = uuid.uuid4().hex
+    persist_home_channel(HomeChannel(platform=Platform("izmir"), chat_id=other, name="Izmir"))
+    monkeypatch.delenv("IZMIR_HOME_CHANNEL")
+    assert cli_home_on(manager)
     _cli(manager, izmir_cmd="home", state="off", name=None)
-    assert saved["IZMIR_HOME_CHANNEL"] == ""
+    assert saved["IZMIR_HOME_CHANNEL"] == "" and not cli_home_on(manager)
+    _cli(manager, izmir_cmd="status")
+    assert "Home chat:        off" in capsys.readouterr().out
+    assert _get_home_target_chat_id("izmir") == ""
+
+
+def cli_home_on(manager) -> bool:
+    """The plugin's own `home_on()` (the copy Hermes loaded)."""
+    from importlib import import_module
+    package = manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0]
+    return import_module(f"{package}.cli").home_on()
 
 
 def test_profile_from_another_plugin_copy(env, monkeypatch, capsys, tmp_path):

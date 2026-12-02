@@ -263,10 +263,27 @@ def _enabled() -> bool:
     return (get_env_value("IZMIR_ENABLED") or "").strip().lower() in ("1", "true", "yes")
 
 
+def _sethome_chat() -> str:
+    """Chat id that `/sethome` saved as Izmir's home in Hermes's config.yaml, or ""."""
+    from hermes_cli.config import load_config
+    platform = ((load_config() or {}).get("platforms") or {}).get("izmir")
+    home = platform.get("home_channel") if isinstance(platform, dict) else None
+    return str(home.get("chat_id") or "") if isinstance(home, dict) else ""
+
+
+def _clear_sethome_chat() -> None:
+    """Remove the home `/sethome` saved in config.yaml (Hermes falls back to it when the .env value is empty)."""
+    from hermes_cli.config import load_config, save_config
+    config = load_config()
+    platform = (config.get("platforms") or {}).get("izmir")
+    if isinstance(platform, dict) and platform.pop("home_channel", None) is not None:
+        save_config(config)
+
+
 def home_on() -> bool:
-    """Whether this profile has a home chat (IZMIR_HOME_CHANNEL)."""
+    """Whether this profile has a home chat (IZMIR_HOME_CHANNEL, or one set with `/sethome`)."""
     from hermes_cli.config import get_env_value
-    return bool((get_env_value(HOME_ENV) or "").strip())
+    return bool((get_env_value(HOME_ENV) or "").strip() or _sethome_chat())
 
 
 def set_home(state: Optional[str], name: Optional[str] = None) -> None:
@@ -275,9 +292,10 @@ def set_home(state: Optional[str], name: Optional[str] = None) -> None:
     from hermes_cli.gateway_setup_wizard import save_env_values
     values = {}
     if state == "on":
-        values[HOME_ENV] = (get_env_value(HOME_ENV) or "").strip() or uuid.uuid4().hex
+        values[HOME_ENV] = (get_env_value(HOME_ENV) or "").strip() or _sethome_chat() or uuid.uuid4().hex
     elif state == "off":
         values[HOME_ENV] = ""
+        _clear_sethome_chat()
     if name is not None:
         values[HOME_NAME_ENV] = " ".join(name.split())
     if values:
