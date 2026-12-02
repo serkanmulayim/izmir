@@ -6,6 +6,7 @@ are rebuilt by both sides, never sent. Pairing: P-256 ECDH (the app's ephemeral 
 from the QR, then with a server ephemeral key) and HKDF-SHA256.
 """
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -33,6 +34,7 @@ TAG_BYTES = 16  # full GCM tag
 CHUNK_BYTES = 64 * 1024  # plaintext bytes per file chunk
 SEALED_CHUNK_BYTES = IV_BYTES + CHUNK_BYTES + TAG_BYTES  # bytes per full encrypted chunk
 PAIR_PREFIX = "izmir1."  # pairing text (and QR content) prefix
+TLS_NAME = "izmir"  # the name in Izmir's self-signed certificate (proxies verify it as the origin's name)
 QR_TLS_PROXY = 0x01  # pairing flag: HTTPS ends at a proxy; the app checks the certificate against public CAs
 QR_KNOWN_FLAGS = QR_TLS_PROXY  # every flag this protocol defines; a QR with any other bit set is refused
 
@@ -47,6 +49,50 @@ def plain_ssl_context_class() -> type:
         if cls.__module__ == "ssl" and cls.__name__ == "SSLContext":
             return cls
     return ssl.SSLContext
+
+
+async def https_self_check(host: str, port: int, cert_file: Path, timeout: float = 5.0) -> Optional[str]:
+    """One real HTTPS request to Izmir's own health endpoint; None when it answers with its own certificate,
+    otherwise what failed, in words. Uses Python's own TLS (see [plain_ssl_context_class]), so a replaced
+    ``ssl`` module cannot hide a server-side failure."""
+    target = "127.0.0.1" if host in ("", "0.0.0.0") else host
+    try:
+        # Default client checks: the chain must lead to Izmir's own certificate, and the name must be TLS_NAME.
+        context = plain_ssl_context_class()(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(cert_file))
+    except (OSError, ssl.SSLError) as exc:
+        return f"Izmir's certificate {cert_file} cannot be read: {exc}"
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(target, port, ssl=context, server_hostname=TLS_NAME), timeout)
+    except ssl.SSLCertVerificationError as exc:
+        return f"something else answers on {target}:{port}: its certificate is not Izmir's ({exc.verify_message})"
+    except ssl.SSLError as exc:
+        return f"the HTTPS handshake on {target}:{port} failed: {exc}"
+    except (OSError, asyncio.TimeoutError) as exc:
+        return f"nothing answers on {target}:{port} ({exc or 'timed out'})"
+    try:
+        writer.write(f"GET /v1/health HTTP/1.1\r\nHost: {TLS_NAME}\r\nConnection: close\r\n\r\n".encode())
+        await writer.drain()
+        answer = await asyncio.wait_for(reader.read(64 * 1024), timeout)
+    except (OSError, ssl.SSLError, asyncio.TimeoutError) as exc:
+        answer, failure = b"", exc or "timed out"
+    else:
+        failure = None
+    finally:
+        writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout)
+        except (OSError, ssl.SSLError, asyncio.TimeoutError):
+            pass
+    if not answer:
+        # The macOS truststore case looks like this: the handshake passes, then the server drops the connection.
+        return (f"the server on {target}:{port} accepted HTTPS but closed the connection without answering"
+                f"{f' ({failure})' if failure else ''}; its TLS setup is broken")
+    if not answer.startswith(b"HTTP/1.1 200") or b'"izmir"' not in answer:
+        status_line = answer.split(b"\r\n", 1)[0].decode(errors="replace")
+        return f"unexpected answer from {target}:{port}: {status_line}"
+    return None
 
 
 class CryptoError(Exception):
@@ -335,17 +381,22 @@ class Keyring:
         path = self._folder / "tls.pem"
         if not path.exists():
             key = ec.generate_private_key(ec.SECP256R1())
-            name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "izmir")])
+            name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, TLS_NAME)])
             now = datetime.now(timezone.utc)
             cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
                     .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1))
                     .not_valid_after(now + timedelta(days=3650))
-                    .add_extension(x509.SubjectAlternativeName([x509.DNSName("izmir")]), critical=False)
+                    .add_extension(x509.SubjectAlternativeName([x509.DNSName(TLS_NAME)]), critical=False)
                     .sign(key, hashes.SHA256()))
             pem = (key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                      serialization.NoEncryption()) + cert.public_bytes(serialization.Encoding.PEM))
             self._secret_file("tls.pem", lambda: pem)
         return path
+
+    @property
+    def tls_path(self) -> Path:
+        """Where Izmir's certificate (and its key) is kept; created on first use."""
+        return self._tls_file()
 
     def tls_context(self) -> ssl.SSLContext:
         """Server TLS context with Izmir's own certificate (apps pin it; no certificate authority)."""

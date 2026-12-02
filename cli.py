@@ -10,6 +10,8 @@ profile; each profile keeps its own chats in its own ``plugin-data/izmir``.
 """
 
 import argparse
+import asyncio
+import concurrent.futures
 import re
 import importlib.util
 import os
@@ -273,6 +275,22 @@ def choose_profiles(answer: str, names: list[str]) -> "Optional[set[str]]":
     return chosen
 
 
+def https_check_line(shared: dict) -> str:
+    """The live HTTPS self-check against the running listener, as one line for `status`."""
+    cert = deployment_dir() / "tls.pem"
+    if not cert.exists():
+        return "not run (Izmir has not started yet: restart the gateway)"
+    # On its own thread, so it works whether or not the caller already runs an event loop.
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        problem = pool.submit(asyncio.run, crypto.https_self_check(shared["host"], shared["port"], cert,
+                                                                    timeout=3.0)).result()
+    if problem is None:
+        return "passed"
+    if problem.startswith("nothing answers"):
+        return f"failed: {problem}. Is the gateway running with Izmir enabled? (hermes gateway restart)"
+    return f"failed: {problem}"
+
+
 def print_proxy_help(shared: dict) -> None:
     """How to put an HTTPS proxy (Cloudflare Tunnel or another) in front of Izmir, with this setup's values."""
     port, cert = shared["port"], deployment_dir() / "tls.pem"
@@ -438,6 +456,7 @@ def handle(args: argparse.Namespace) -> None:
             if shared:
                 print("Apps trust:       " + ("the proxy's public certificate (HTTPS proxy route)" if shared["tls_proxy"]
                                               else "Izmir's own certificate (pinned)"))
+                print("HTTPS self-check: " + https_check_line(shared))
             print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")
             if messaging_missing():
                 print(MESSAGING_HINT)

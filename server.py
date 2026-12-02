@@ -269,6 +269,7 @@ class Hub:
         self._pair_attempts: deque[float] = deque()  # times of recent pairing attempts
         self._runner: Optional[web.AppRunner] = None  # running server
         self.host, self.requested_port = "", 0  # where it listens
+        self.tls_problem: Optional[str] = None  # last HTTPS self-check: None = passed (or not run yet)
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -289,6 +290,14 @@ class Hub:
         await self._runner.setup()
         # HTTPS only, with Izmir's own certificate; apps trust exactly that certificate (pinned via the QR).
         await web.TCPSite(self._runner, host, port, ssl_context=self.devices.keyring.tls_context()).start()
+        # One real HTTPS request to ourselves: catches anything that breaks TLS here (e.g. a library that replaced
+        # Python's ssl for the whole process). Izmir keeps running; the error says what to do.
+        self.tls_problem = await crypto.https_self_check(host, self.port, self.devices.keyring.tls_path)
+        if self.tls_problem:
+            logger.error("[Izmir] HTTPS self-check failed: %s. Apps cannot connect. Run `hermes izmir status` to "
+                         "check again after a fix.", self.tls_problem)
+        else:
+            logger.info("[Izmir] HTTPS self-check passed on port %s", self.port)
 
     @property
     def port(self) -> int:

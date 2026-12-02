@@ -83,7 +83,7 @@ own. The handshake: [pairing](encryption-and-pairing-protocol.md#4-pairing).
 ## 4. Commands
 
 ```
-hermes izmir status               # shared settings, this profile on/off
+hermes izmir status               # shared settings, this profile on/off, a live HTTPS self-check
 hermes izmir devices              # paired phones
 hermes izmir revoke <id>          # lock a phone out now; also starts a new encryption key
 hermes izmir rotate-keys          # new encryption key for new messages
@@ -92,7 +92,8 @@ hermes plugins update izmir       # update for every profile, then: hermes gatew
 hermes izmir purge                # delete Izmir's data for every profile (see below)
 ```
 
-Apps fetch new keys by themselves; older messages stay readable.
+Apps fetch new keys by themselves; older messages stay readable. Izmir also runs the HTTPS self-check when it starts
+and logs an error in the gateway log if it fails.
 
 **Removing Izmir.** `hermes plugins remove izmir` deletes Izmir's code only; its data (paired devices, keys, chats)
 stays in `plugin-data`, so a reinstall keeps every phone paired. To remove everything:

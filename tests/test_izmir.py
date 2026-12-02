@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Optional
 
 import httpx
 import pytest
@@ -1118,12 +1119,177 @@ def test_https_works_when_ssl_is_replaced_by_truststore(env, monkeypatch):
     async def flow():
         truststore.inject_into_ssl()  # as Hermes does at start
         try:
+            # On every OS (not only where the handshake breaks): the server context is Python's own class.
+            assert _crypto(adapter).plain_ssl_context_class().__module__ == "ssl"
             assert await adapter.connect()
         finally:
             truststore.extract_from_ssl()
         try:
+            assert adapter._hub.tls_problem is None  # the start-up self-check passed
             async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
                 assert (await http.get("/v1/health")).json()["server"] == "izmir"
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def _cert_file(path: Path, name: str = "izmir") -> Path:
+    """A self-signed certificate with its key, as Izmir keeps it (tls.pem), for test servers."""
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.x509.oid import NameOID
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
+            .sign(key, hashes.SHA256()))
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                       serialization.NoEncryption()) + cert.public_bytes(serialization.Encoding.PEM))
+    return path
+
+
+async def _tls_server(cert: Path, answer: Optional[bytes]):
+    """A local HTTPS test server with ``cert``: answers ``answer`` to any request, or closes without answering."""
+    import ssl
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert)
+
+    async def handle(reader, writer):
+        """Read the request, then answer or just close."""
+        await reader.readuntil(b"\r\n\r\n")
+        if answer is not None:
+            writer.write(answer)
+            await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0, ssl=context)
+    return server, server.sockets[0].getsockname()[1]
+
+
+def test_https_self_check_names_each_failure(tmp_path):
+    """The self-check passes only for Izmir's own certificate and a real health answer; each failure is named."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("izmir_crypto_selfcheck",
+                                                  Path(__file__).resolve().parents[1] / "crypto.py")
+    crypto = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(crypto)
+    ours, other = _cert_file(tmp_path / "ours.pem"), _cert_file(tmp_path / "other.pem")
+    health = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{"server": "izmir"}'
+
+    async def check(cert: Path, answer: Optional[bytes], expected: Optional[str], trust: Path = ours):
+        """Start a server with ``cert`` and ``answer``; the self-check (trusting ``trust``) must report ``expected``."""
+        server, port = await _tls_server(cert, answer)
+        try:
+            problem = await crypto.https_self_check("127.0.0.1", port, trust, timeout=3)
+        finally:
+            server.close()
+            await server.wait_closed()
+        if expected is None:
+            assert problem is None, problem
+        else:
+            assert problem and expected in problem, problem
+
+    async def flow():
+        await check(ours, health, None)  # Izmir itself: passes
+        await check(other, health, "not Izmir's")  # another server on the port
+        await check(ours, None, "closed the connection")  # handshake passes, then dropped (the macOS case)
+        await check(ours, b"HTTP/1.1 404 Not Found\r\n\r\n", "unexpected answer")  # not Izmir's health
+        await check(ours, health, "cannot be read", trust=tmp_path / "missing.pem")  # no certificate file
+        # Nothing listening at all.
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            free = s.getsockname()[1]
+        problem = await crypto.https_self_check("0.0.0.0", free, ours, timeout=3)  # 0.0.0.0 is checked on 127.0.0.1
+        assert problem and "nothing answers on 127.0.0.1" in problem, problem
+
+    asyncio.run(flow())
+
+
+def test_self_check_at_start_and_in_status(env, monkeypatch, capsys, caplog):
+    """The gateway logs the start-up self-check; a failure is logged as an error and Izmir keeps serving;
+    `status` runs the check live."""
+    import logging
+    registry, manager, _tmp = env
+    from importlib import import_module
+    package = manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0]
+    store = import_module(f"{package}.store")
+    adapter = _adapter(registry, monkeypatch, [])
+    caplog.set_level(logging.INFO)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            assert adapter._hub.tls_problem is None
+            assert "HTTPS self-check passed" in caplog.text
+            shared = store.load_shared_config()
+            store.save_shared_config(shared["host"], adapter.port)  # status checks the configured port
+            await asyncio.to_thread(_cli, manager, izmir_cmd="status")
+            assert "HTTPS self-check: passed" in capsys.readouterr().out
+        finally:
+            await adapter.disconnect()
+        # Nothing listens any more: status says so and how to fix it.
+        await asyncio.to_thread(_cli, manager, izmir_cmd="status")
+        out = capsys.readouterr().out
+        assert "HTTPS self-check: failed: nothing answers" in out and "hermes gateway restart" in out
+
+    asyncio.run(flow())
+    # A failing check is an error in the log, and Izmir still serves.
+    monkeypatch.setattr(_crypto(adapter), "https_self_check", lambda *a, **k: _async_value("TLS is broken"))
+    adapter = _adapter(registry, monkeypatch, [])
+
+    async def failing():
+        assert await adapter.connect()
+        try:
+            assert adapter._hub.tls_problem == "TLS is broken"
+            errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+            assert any("HTTPS self-check failed: TLS is broken" in r.getMessage() for r in errors)
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                assert (await http.get("/v1/health")).status_code == 200
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(failing())
+
+
+async def _async_value(value):
+    """``value``, as an awaitable (stands in for an async function's result)."""
+    return value
+
+
+def test_self_check_catches_the_replaced_ssl_bug(env, monkeypatch):
+    """Regression: with the old server context (built from ssl's replaced class), the self-check reports the
+    failure on macOS, where truststore breaks server handshakes; elsewhere that context still works."""
+    truststore = pytest.importorskip("truststore")
+    import ssl
+    registry, _manager, _tmp = env
+    adapter = _adapter(registry, monkeypatch, [])
+
+    def old_tls_context(self):
+        """Izmir's server context before the fix: whatever class ssl.SSLContext currently is."""
+        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        context.load_cert_chain(self.tls_path)
+        return context
+
+    monkeypatch.setattr(_crypto(adapter).Keyring, "tls_context", old_tls_context)
+
+    async def flow():
+        truststore.inject_into_ssl()
+        try:
+            assert await adapter.connect()
+        finally:
+            truststore.extract_from_ssl()
+        try:
+            problem = adapter._hub.tls_problem
+            if sys.platform == "darwin":
+                assert problem and "closed the connection" in problem, problem
+            else:
+                assert problem is None, problem
         finally:
             await adapter.disconnect()
 
