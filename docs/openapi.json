@@ -42,7 +42,7 @@
     "/v1/pair": {
       "post": {
         "operationId": "pair",
-        "summary": "Pairing handshake (sealed boxes; see the encryption and pairing protocol)",
+        "summary": "Pairing handshake (sealed boxes; see the encryption and pairing protocol). The request box carries the app's capability list; 403 codes: bad_code, bad_passphrase, pq_expected (a capable phone sent a P-256 request), pq_unavailable (this Izmir's Python lacks the algorithms), pq_required (this Izmir refuses ECC-only phones; the message is a sentence for the user)",
         "parameters": [
           {
             "$ref": "#/components/parameters/Protocol"
@@ -1744,7 +1744,7 @@
           },
           "box": {
             "type": "string",
-            "description": "AES-256-GCM sealed JSON: IV | ciphertext | tag, base64url"
+            "description": "AES-256-GCM sealed JSON: IV | ciphertext | tag, base64url. Request: the code, the device name, the device's public keys and caps (its capability list: ml-kem-1024, ml-dsa-87; none = P-256 mode). Answer: device_id and the KEKs, as in GET /v1/keys"
           },
           "pq": {
             "type": "object",

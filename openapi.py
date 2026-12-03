@@ -26,7 +26,10 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/v1/health", "health", False, "Izmir's version and the protocols it serves", None, "Health",
           (403,)),
     Route("POST", "/v1/pair", "pair", False, "Pairing handshake (sealed boxes; see the encryption and pairing "
-          "protocol)", "PairBoxes", "PairBoxes", (400, 403, 429)),
+          "protocol). The request box carries the app's capability list; 403 codes: bad_code, bad_passphrase, "
+          "pq_expected (a capable phone sent a P-256 request), pq_unavailable (this Izmir's Python lacks the "
+          "algorithms), pq_required (this Izmir refuses ECC-only phones; the message is a sentence for the user)",
+          "PairBoxes", "PairBoxes", (400, 403, 429)),
     Route("GET", "/v1/pq-keys", "pq_keys", False, "Izmir's post-quantum public keys (the app checks them against "
           "the fingerprint in the QR); 404 when this Izmir's Python lacks the algorithms", None, "PqKeys", (403, 404)),
     Route("GET", "/v1/profiles", "list_profiles", True, "Profiles this Hermes serves", None, "Profiles"),
@@ -86,7 +89,10 @@ SCHEMAS: dict[str, Any] = {
                     "post_quantum": {"type": "boolean", "description": "this Izmir pairs phones that support it "
                                      "in post-quantum mode (false: its Python lacks the algorithms)"}}),
     "PairBoxes": _obj({"epk": {**_B64, "description": "one-time public key, uncompressed P-256, base64url"},
-                       "box": {**_B64, "description": "AES-256-GCM sealed JSON: IV | ciphertext | tag, base64url"},
+                       "box": {**_B64, "description": "AES-256-GCM sealed JSON: IV | ciphertext | tag, base64url. "
+                               "Request: the code, the device name, the device's public keys and caps (its "
+                               "capability list: ml-kem-1024, ml-dsa-87; none = P-256 mode). Answer: device_id "
+                               "and the KEKs, as in GET /v1/keys"},
                        "pq": _obj({"ct": {**_B64, "description": "ML-KEM-1024 ciphertext: in the request for "
                                           "Izmir's ML-KEM key, in the answer for the app's one-time ML-KEM key"},
                                    "epk": {**_B64, "description": "request only: the app's one-time ML-KEM-1024 "
