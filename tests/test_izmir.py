@@ -715,6 +715,51 @@ def test_profiles_share_one_listener(env, monkeypatch, capsys, tmp_path):
     asyncio.run(flow())
 
 
+def test_renaming_a_profile_from_the_app(env, monkeypatch, capsys, tmp_path):
+    """An app renames a profile: every device sees it and the setting is saved."""
+    registry, manager, _ = env
+    main = _adapter(registry, monkeypatch, [])
+    factory = registry.get("izmir").adapter_factory
+    work_home = Path(os.environ["HERMES_HOME"]) / "profiles" / "work"
+    work_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(work_home))
+    monkeypatch.setenv("IZMIR_NAME", "Work")
+    from gateway.config import PlatformConfig
+    work = factory(PlatformConfig(enabled=True, extra={"port": "0"}))  # built in the work profile's home
+    monkeypatch.setenv("HERMES_HOME", str(work_home.parent.parent))
+    saved: list = []  # settings written to a profile's .env, in order
+    import hermes_cli.gateway_setup_wizard as wizard
+    monkeypatch.setattr(wizard, "save_env_values", lambda **v: saved.append(v))
+    text = _pair_code(manager, capsys)
+
+    async def flow():
+        assert await main.connect()
+        assert await work.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{main.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, main, text)
+                other = await _paired(http, main, _pair_code(manager, capsys), "second phone")
+
+                async def names(device) -> list:
+                    """Profile names as a device lists them."""
+                    return [p["name"] for p in (await device.http.get("/v1/profiles")).json()["profiles"]]
+
+                r = await app.rename_profile("work", "  Office  ")
+                assert r.status_code == 200 and r.json() == {"profile": {"id": "work", "name": "Office", "voice": False}}
+                assert saved == [{"IZMIR_NAME": "Office"}]
+                assert await names(other) == ["Test Hermes", "Office"]  # the other phone sees it
+                for bad in ("", "   ", "x" * 41, "two\nlines", 7):
+                    r = await http.patch("/v1/p/work", json={"name": bad})
+                    assert r.status_code == 400 and r.json()["error"]["code"] == "bad_name"
+                assert (await app.rename_profile("nobody", "X")).status_code == 404
+                assert await names(app) == ["Test Hermes", "Office"] and len(saved) == 1
+        finally:
+            await work.disconnect()
+            await main.disconnect()
+
+    asyncio.run(flow())
+
+
 def test_shared_settings_are_kept_unless_a_change_is_confirmed(env, monkeypatch, capsys):
     """The first setup sets the shared listener; later setups keep it unless a change is confirmed."""
     _, manager, tmp_path = env
@@ -1213,6 +1258,7 @@ def test_responses_match_the_openapi_schemas(env, monkeypatch, capsys):
                 check("MessageResponse", (await app.send("default", conv, "hi")).json())
                 check("Sync", (await http.get("/v1/p/default/sync", params={"cursor": 0})).json())
                 check("ConversationResponse", (await app.rename("default", conv, "Renamed")).json())
+                check("ProfileResponse", (await app.rename_profile("default", "Renamed Hermes")).json())
                 r, _, _ = await app.upload("default", conv, b"bytes")
                 check("FileResponse", r.json())
                 check("ConversationPage", (await http.get("/v1/p/default/conversations")).json())

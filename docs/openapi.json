@@ -251,6 +251,107 @@
         ]
       }
     },
+    "/v1/p/{profile}": {
+      "patch": {
+        "operationId": "rename_profile",
+        "summary": "Rename a profile for every device",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "400": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileRename"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
     "/v1/p/{profile}/commands": {
       "get": {
         "operationId": "commands",
@@ -1412,33 +1513,59 @@
           "keys"
         ]
       },
+      "Profile": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "voice": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ]
+      },
       "Profiles": {
         "type": "object",
         "properties": {
           "profiles": {
             "type": "array",
             "items": {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "voice": {
-                  "type": "boolean"
-                }
-              },
-              "required": [
-                "id",
-                "name"
-              ]
+              "$ref": "#/components/schemas/Profile"
             }
           }
         },
         "required": [
           "profiles"
+        ]
+      },
+      "ProfileRename": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "1-40 characters after trimming"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "ProfileResponse": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "$ref": "#/components/schemas/Profile"
+          }
+        },
+        "required": [
+          "profile"
         ]
       },
       "Commands": {

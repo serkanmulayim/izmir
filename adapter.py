@@ -249,7 +249,8 @@ class IzmirAdapter(BasePlatformAdapter):
         self._keys = devices_store()
         self._store = Store(self._data / CHATS_DB, keyring=self._keys.keyring)
         self._server = ProfileApi(self._profile, self._store, self._name, self._schedule_delivery, _command_list,
-                                  self._answer_card_in_scope, self._delete_sessions_in_scope, voice=self._voice)
+                                  self._answer_card_in_scope, self._delete_sessions_in_scope, voice=self._voice,
+                                  on_rename=self._rename_in_scope)
         async with _hub_lock():
             hub = shared_hub()
             if hub is not None and getattr(hub, "version", None) != HUB_VERSION:
@@ -334,6 +335,20 @@ class IzmirAdapter(BasePlatformAdapter):
             for conversation_id in (self._store.hermes_delete_pending() if self._store else []):
                 await self._delete_sessions_in_scope(conversation_id)
             await asyncio.sleep(SESSION_DELETE_RETRY_S)
+
+    async def _save_settings_in_scope(self, **values: str) -> None:
+        """Write values to this profile's .env (as `hermes izmir setup` does) inside this profile's scope."""
+        def save() -> None:
+            """Imported here so the published function is looked up at call time."""
+            from hermes_cli.gateway_setup_wizard import save_env_values
+            save_env_values(**values)
+
+        await asyncio.get_running_loop().create_task(asyncio.to_thread(save), context=self._context.copy())
+
+    async def _rename_in_scope(self, name: str) -> None:
+        """An app renamed this profile: keep the name for the next start (the API shows it at once)."""
+        await self._save_settings_in_scope(IZMIR_NAME=name)
+        self._name = name
 
     async def _answer_card_in_scope(self, message_id: str, value: str) -> tuple[int, str]:
         """Answer a card inside this profile's scope."""

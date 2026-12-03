@@ -47,6 +47,7 @@ MAX_FILE_BYTES = 25 * 1024 * 1024  # largest file an app may upload (plain size)
 # Largest encrypted upload: the plain limit plus IV and tag of every 64 KB chunk.
 MAX_BLOB_BYTES = MAX_FILE_BYTES + (MAX_FILE_BYTES // crypto.CHUNK_BYTES + 1) * (crypto.IV_BYTES + crypto.TAG_BYTES)
 MAX_TEXT_CHARS = 100_000  # longest message an app may send
+PROFILE_NAME_MAX = 40  # longest profile name an app may set
 PAGE_DEFAULT, PAGE_MAX = 50, 200  # items per page for conversation and message lists
 MAX_WAIT_S = 600  # longest sync long-poll (apps in the background wait minutes, answered at once on news)
 TYPING_TTL_S = 8.0  # a typing signal is shown this long unless renewed
@@ -77,7 +78,8 @@ class ProfileApi:
     def __init__(self, profile: str, store: Store, name: str, on_message: Callable[[dict[str, Any]], Awaitable[None]],
                  commands: Callable[[], list[dict[str, str]]],
                  on_card: Callable[[str, str], Awaitable[tuple[int, str]]],
-                 on_deleted: Callable[[str], Awaitable[bool]], voice: bool = False) -> None:
+                 on_deleted: Callable[[str], Awaitable[bool]], voice: bool = False,
+                 on_rename: Optional[Callable[[str], Awaitable[None]]] = None) -> None:
         self.profile = profile  # profile id used in URLs ("default" for the main profile)
         self.store = store  # this profile's database
         self.name = name  # shown in the app
@@ -86,6 +88,7 @@ class ProfileApi:
         self._commands = commands  # slash commands for the app's autocomplete
         self._on_card = on_card  # answers a card: (message id, value) → (HTTP status, error text or "")
         self._on_deleted = on_deleted  # deletes Hermes's sessions of a deleted chat; False = busy, retried later
+        self._on_rename = on_rename  # saves a new profile name in the profile's settings
         self._changed = asyncio.Event()  # set whenever new sync events exist
         self._typing: dict[str, float] = {}  # conversation id → typing shown until (epoch s)
         self.closed = False  # profile left the hub: wake and end long-polls
@@ -138,6 +141,18 @@ class ProfileApi:
     async def commands(self, request: web.Request) -> web.Response:
         """The profile's slash commands, for the app's suggestions."""
         return web.json_response({"commands": self._commands()})
+
+    async def rename_profile(self, request: web.Request) -> web.Response:
+        """Rename this profile for every device: {name} (1-40 characters after trimming). Saved as IZMIR_NAME."""
+        name = (await _json(request)).get("name")
+        name = name.strip() if isinstance(name, str) else ""
+        if not 1 <= len(name) <= PROFILE_NAME_MAX or not name.isprintable():
+            return _error(400, "bad_name", f"name must be 1-{PROFILE_NAME_MAX} characters.")
+        if self._on_rename is None:
+            return _error(404, "not_found", "This profile cannot be renamed here.")
+        await self._on_rename(name)
+        self.name = name
+        return web.json_response({"profile": self.summary()})
 
     async def rename_conversation(self, request: web.Request) -> web.Response:
         """Rename a conversation: {title: envelope} (1-60 characters after trimming)."""
@@ -412,6 +427,8 @@ class Hub:
             api = self.profiles.get(request.match_info["profile"])
             if api is None:
                 return _error(404, "unknown_profile", "No such profile here, or it is not running Izmir.")
+            if not hasattr(api, method):  # that profile runs an older copy of the plugin
+                return _error(404, "not_found", "This profile's Izmir is older and cannot do this; update it.")
             return await getattr(api, method)(request)
         return handle
 

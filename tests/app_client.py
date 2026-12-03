@@ -175,6 +175,10 @@ class App:
                 found.pop(e["data"]["id"], None)
         return sorted(found.values(), key=lambda c: c["updated"], reverse=True)
 
+    async def rename_profile(self, profile: str, name: str):
+        """Rename a profile for every device."""
+        return await self.http.patch(f"/v1/p/{profile}", json={"name": name})
+
     async def rename(self, profile: str, conv: str, title: str):
         """Rename a conversation (encrypted title)."""
         env = self.c.seal_envelope(self.current, self.keks[self.current], title.encode(),
