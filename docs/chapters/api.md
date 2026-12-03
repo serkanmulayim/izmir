@@ -95,15 +95,23 @@ The decrypted body by `type`:
 |---|---|
 | `text` | `{text}`: full text, never truncated, CommonMark |
 | `file` | `{file_id, key, name, mime, size, caption, voice, thumb?}`: `key` is the file key (base64url); `thumb` a tiny base64url JPEG |
-| `card` | `{kind: approval\|clarify, text, options:[{label, value, style}], other, state: open\|answered\|expired, answer}` |
+| `card` | `{kind: approval\|clarify\|choice\|model\|confirm, text, options:[{label, value, style, current?, group?}], other, state: open\|answered\|expired, answer}` |
 | `metrics` | `{reply_to, turn_seconds, ttft_seconds, context_tokens, context_length, output_tokens, reasoning_tokens, input_tokens, cache_read_tokens, api_calls, model}` |
 
 To send a file: upload the encrypted file with an app-chosen id, then send a `file` message whose body names it
 with its key. Izmir decrypts it only to hand it to Hermes.
 
-**Cards.** Approvals and multiple-choice questions arrive as `card` messages. The app answers with one option
-`value` (or `other`, after which Hermes takes the next typed message as the answer). A card that closes is sent
-again with `state` `answered` or `expired`; answering it then returns 409 `card_closed`.
+**Cards.** Approvals, multiple-choice questions and slash-command pickers arrive as `card` messages. The app answers
+with one option `value` (or `other`, after which Hermes takes the next typed message as the answer). A card that
+closes is sent again with `state` `answered` or `expired`; answering it then returns 409 `card_closed`.
+
+| `kind` | Sent for | Notes |
+|---|---|---|
+| `approval` | a dangerous command | once, session, always or deny |
+| `clarify` | a question with choices | plus `other` |
+| `choice` | `/reasoning`, `/fast` and other one-choice settings | `current: true` marks the active value; Hermes's reply follows as a `text` message |
+| `model` | `/model` with no arguments | one option per model, `group` is its provider; the reply follows as a `text` message |
+| `confirm` | a slash command that asks first (e.g. `/reload-mcp`) | the answer is sent on as the user's `/approve`, `/always` or `/cancel` message |
 
 ## 4. Sync
 

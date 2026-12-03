@@ -431,7 +431,10 @@ def test_approval_and_clarify_cards(env, monkeypatch, capsys):
     adapter = _adapter(registry, monkeypatch, [])
     text = _pair_code(manager, capsys)
     from tools import approval, clarify_gateway
-    from tools.approval_gateway_wait import _ApprovalEntry
+    try:  # Hermes internals the test fakes a pending approval with (moved in newer Hermes)
+        from tools.approval_gateway_wait import _ApprovalEntry
+    except ImportError:
+        from approval.gateway_wait import _ApprovalEntry
     session, conv = "agent:main:izmir:dm:c1", uuid.uuid4().hex
     entry = _ApprovalEntry({"command": "rm -rf build", "request_id": "req-1"})
     approval._gateway_queues[session] = [entry]  # what the agent thread registers while it waits (test setup)
@@ -493,6 +496,85 @@ def test_approval_and_clarify_cards(env, monkeypatch, capsys):
             await adapter.disconnect()
             approval._gateway_queues.pop(session, None)
             clarify_gateway.clear_session(session)
+
+    asyncio.run(flow())
+
+
+def test_slash_command_pickers(env, monkeypatch, capsys):
+    """`/reasoning`-style choices, `/model` and slash confirmations arrive as cards: a tap runs Hermes's callback and
+    its reply follows as text; a confirmation goes back to Hermes as the typed reply it accepts."""
+    registry, manager, _ = env
+    received: list = []
+    adapter = _adapter(registry, monkeypatch, received)
+    for hook in ("send_choice_picker", "send_model_picker", "send_slash_confirm"):  # what the gateway checks
+        assert getattr(type(adapter), hook, None) is not None
+    text = _pair_code(manager, capsys)
+    conv = uuid.uuid4().hex
+    picked: list = []
+
+    async def on_choice(chat_id, value):
+        """Hermes's choice callback (records the call)."""
+        picked.append(("choice", chat_id, value))
+        return f"Reasoning effort set to {value}."
+
+    async def on_model(chat_id, model_id, provider):
+        """Hermes's model callback (records the call)."""
+        picked.append(("model", chat_id, model_id, provider))
+        return f"Switched to {model_id}."
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+
+                async def card(kind: str) -> dict:
+                    """Newest card of a kind."""
+                    events = (await app.sync("default"))["events"]
+                    return [e["data"] for e in events if e["kind"] == "message" and e["data"]["type"] == "card"
+                            and e["data"]["body"]["kind"] == kind][-1]
+
+                async def answer(card_id: str, value: str):
+                    """Tap a card button."""
+                    return await http.post(f"/v1/p/default/cards/{card_id}/answer", json={"value": value})
+
+                async def last_text() -> str:
+                    """Newest text message."""
+                    events = (await app.sync("default"))["events"]
+                    return [e["data"] for e in events if e["kind"] == "message" and e["data"]["type"] == "text"][-1]
+
+                # A one-choice setting: the current value is marked; a tap runs the callback once.
+                choices = [{"value": "low", "label": "Low", "is_current": False},
+                           {"value": "high", "label": "High", "is_current": True}]
+                assert (await adapter.send_choice_picker(conv, "Reasoning effort", choices, "s1", on_choice)).success
+                c = await card("choice")
+                assert [(o["label"], o["current"]) for o in c["body"]["options"]] == [("Low", False), ("High", True)]
+                assert (await answer(c["id"], "7")).status_code == 400
+                assert (await answer(c["id"], "0")).status_code == 200
+                assert picked == [("choice", conv, "low")]
+                assert (await last_text())["body"]["text"] == "Reasoning effort set to low."
+                assert (await card("choice"))["body"] == {**c["body"], "state": "answered", "answer": "Low"}
+                assert (await answer(c["id"], "1")).status_code == 409
+                # /model: every model grouped by provider, the current one marked.
+                providers = [{"slug": "openrouter", "name": "OpenRouter", "models": ["openai/gpt-x", "acme/m1"]},
+                             {"slug": "local", "name": "Local", "models": ["qwen-9b"]}]
+                assert (await adapter.send_model_picker(conv, providers, "acme/m1", "openrouter", "s1", on_model)).success
+                m = await card("model")
+                assert [(o["group"], o["label"], o["current"]) for o in m["body"]["options"]] == [
+                    ("OpenRouter", "gpt-x", False), ("OpenRouter", "m1", True), ("Local", "qwen-9b", False)]
+                assert (await answer(m["id"], "2")).status_code == 200
+                assert picked[-1] == ("model", conv, "qwen-9b", "local")
+                assert (await last_text())["body"]["text"] == "Switched to qwen-9b."
+                assert not (await adapter.send_model_picker(conv, [], "", "", "s1", on_model)).success  # text list
+                # A slash confirmation: the tap reaches Hermes as the user's typed /approve.
+                assert (await adapter.send_slash_confirm(conv, "Reload MCP?", "Reload all MCP servers?", "s1", "9")).success
+                k = await card("confirm")
+                assert [o["value"] for o in k["body"]["options"]] == ["once", "always", "cancel"]
+                assert (await answer(k["id"], "once")).status_code == 200
+                await _wait_for(lambda: any(e.text == "/approve" for e in received))
+                assert (await card("confirm"))["body"]["answer"] == "Approve once"
+        finally:
+            await adapter.disconnect()
 
     asyncio.run(flow())
 

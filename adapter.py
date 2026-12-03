@@ -471,6 +471,44 @@ class IzmirAdapter(BasePlatformAdapter):
         return self._post_card(chat_id, "clarify", question, options, other=True,
                                resolves={"clarify_id": clarify_id, "choices": [str(c) for c in choices]})
 
+    async def send_choice_picker(self, chat_id: str, title: str, choices: list, session_key: str,
+                                 on_choice_selected, metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """A one-choice setting (e.g. `/reasoning`, `/fast`) as a card; the current value is marked."""
+        options = [{"label": str(c.get("label") or c.get("value")), "value": str(i), "style": "",
+                    "current": bool(c.get("is_current"))} for i, c in enumerate(choices)]
+        return self._post_card(chat_id, "choice", title, options, other=False,
+                               resolves={"values": [str(c.get("value")) for c in choices],
+                                         "labels": [o["label"] for o in options], "callback": on_choice_selected})
+
+    async def send_model_picker(self, chat_id: str, providers: list, current_model: str, current_provider: str,
+                                session_key: str, on_model_selected,
+                                metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """`/model` as a card: every model, grouped by provider (``group``), the current one marked."""
+        options, picks = [], []
+        for provider in providers:
+            slug, group = str(provider.get("slug") or ""), str(provider.get("name") or provider.get("slug") or "")
+            for model in provider.get("models") or []:
+                model_id = str(model)
+                options.append({"label": model_id.split("/")[-1], "value": str(len(picks)), "style": "",
+                                "group": group, "current": slug == current_provider and model_id == current_model})
+                picks.append((model_id, slug))
+        if not options:
+            return SendResult(success=False, error="no models to show")  # Hermes sends its text list instead
+        text = f"Current model: {current_model or 'unknown'}. Pick a model:"
+        return self._post_card(chat_id, "model", text, options, other=False,
+                               resolves={"picks": picks, "callback": on_model_selected})
+
+    async def send_slash_confirm(self, chat_id: str, title: str, message: str, session_key: str, confirm_id: str,
+                                 metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """A slash-command confirmation (e.g. `/reload-mcp`) as a card; an answer is sent to Hermes as the typed
+        reply it accepts (`/approve`, `/always`, `/cancel`)."""
+        options = [{"label": "Approve once", "value": "once", "style": "primary"},
+                   {"label": "Always approve", "value": "always", "style": ""},
+                   {"label": "Cancel", "value": "cancel", "style": "danger"}]
+        text = f"{title}\n\n{message}" if title and title not in message else message
+        return self._post_card(chat_id, "confirm", text, options, other=False,
+                               resolves={"chat_id": chat_id, "labels": {o["value"]: o["label"] for o in options}})
+
     async def retire_clarify_card(self, clarify_id: str, notice: str = "") -> None:
         """The question ended without a tap (timeout, reset): close its card."""
         for message_id, info in list(self._cards.items()):
@@ -486,6 +524,8 @@ class IzmirAdapter(BasePlatformAdapter):
         if info is None or message["body"].get("state") != "open":
             return 409, "This question is no longer open."
         extra = self.config.extra or {}
+        if info["kind"] in ("choice", "model", "confirm"):
+            return await self._answer_picker(message_id, message["conversation_id"], info, value, extra)
         if info["kind"] == "approval":
             if value not in info["labels"]:
                 return 400, "Unknown choice."
@@ -518,6 +558,42 @@ class IzmirAdapter(BasePlatformAdapter):
             self._close_card(message_id, "expired", "")
             return 409, "This question is no longer open."
         self._close_card(message_id, "answered", choice)
+        return 200, ""
+
+    async def _answer_picker(self, message_id: str, chat_id: str, info: dict[str, Any], value: str,
+                             extra: dict) -> tuple[int, str]:
+        """Answer a choice, model or confirmation card: run Hermes's callback and post what it says."""
+        if info["kind"] == "confirm":
+            if value not in info["labels"]:
+                return 400, "Unknown choice."
+            self._close_card(message_id, "answered", info["labels"][value])
+            # Hermes resolves a pending confirmation from the typed reply; send it as the user's message.
+            text = {"once": "/approve", "always": "/always", "cancel": "/cancel"}[value]
+            wire, _ = self._store.add_message(uuid.uuid4().hex, chat_id, "user", "text", {"text": text}, "sent")
+            if self._server:
+                self._server.notify()
+            await self._schedule_delivery(self._store.plain(wire))
+            return 200, ""
+        count = len(info["picks"] if info["kind"] == "model" else info["values"])
+        if not value.isdigit() or int(value) >= count:
+            return 400, "Unknown choice."
+        from gateway.approval_actor import picker_refusal, refusal_text
+        if requester := picker_refusal(info["callback"], OWNER, extra=extra):
+            return 403, refusal_text(requester)
+        index = int(value)
+        self._close_card(message_id, "answered", info["picks"][index][0] if info["kind"] == "model"
+                         else info["labels"][index])
+        try:
+            if info["kind"] == "model":
+                model_id, provider = info["picks"][index]
+                reply = await info["callback"](chat_id, model_id, provider)
+            else:
+                reply = await info["callback"](chat_id, info["values"][index])
+        except Exception as exc:
+            logger.exception("[%s] picker selection failed", self.name)
+            reply = f"Could not apply it: {exc}"
+        if reply:
+            self._post(chat_id, "text", {"text": str(reply)})
         return 200, ""
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
