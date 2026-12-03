@@ -28,7 +28,8 @@ PASSPHRASE_FILE = "passphrase.json"  # pairing passphrase salt and derived key (
 _DEPLOYMENT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL, last_seen REAL,
-    revoked INTEGER NOT NULL DEFAULT 0, agree_public BLOB, sign_public BLOB);
+    revoked INTEGER NOT NULL DEFAULT 0, agree_public BLOB, sign_public BLOB, kem_public BLOB, dsa_public BLOB,
+    caps TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS nonces (
     nonce TEXT PRIMARY KEY, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS pair_codes (
@@ -199,6 +200,8 @@ class Store:
         self._db.execute("PRAGMA busy_timeout=5000")
         retired = self._retire_old_devices() if deployment else 0
         self._db.executescript(_DEPLOYMENT_SCHEMA if deployment else _CHATS_SCHEMA)
+        if deployment:
+            self._add_device_columns()
         self._drop_empty(_CHATS_TABLES if deployment else _DEPLOYMENT_TABLES)
         path.chmod(0o600)
         # The deployment database owns the keys; a profile database borrows them.
@@ -236,6 +239,16 @@ class Store:
             COMMIT;""")
         return active
 
+    def _add_device_columns(self) -> None:
+        """Add the post-quantum columns to a devices table from before them (its devices stay P-256 devices)."""
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(devices)")}
+        for name, kind in (("kem_public", "BLOB"), ("dsa_public", "BLOB"), ("caps", "TEXT NOT NULL DEFAULT ''")):
+            if name not in columns:
+                try:
+                    self._db.execute(f"ALTER TABLE devices ADD COLUMN {name} {kind}")
+                except sqlite3.OperationalError:  # another process (gateway or CLI) added it at the same moment
+                    pass
+
     # -- pairing and devices -----------------------------------------------------
 
     def new_pair_code(self) -> str:
@@ -266,21 +279,27 @@ class Store:
             self._db.execute("UPDATE pair_codes SET attempts = attempts + 1")
             self._db.execute("DELETE FROM pair_codes WHERE attempts >= ?", (PAIR_CODE_MAX_ATTEMPTS,))
 
-    def set_device_keys(self, device_id: str, agree_public: bytes, sign_public: bytes) -> None:
-        """Keep a device's public keys from pairing: key agreement (KEKs are wrapped to it) and signing (its calls)."""
+    def set_device_keys(self, device_id: str, agree_public: bytes, sign_public: bytes,
+                        kem_public: Optional[bytes] = None, dsa_public: Optional[bytes] = None, caps: str = "") -> None:
+        """Keep a device's public keys from pairing: key agreement (KEKs are wrapped to it) and signing (its calls).
+        A post-quantum device also has ``kem_public`` (ML-KEM-1024) and ``dsa_public`` (ML-DSA-87); having them
+        marks it as post-quantum for good. ``caps``: the capabilities it listed, e.g. "ml-kem-1024,ml-dsa-87"."""
         with self._lock:
-            self._db.execute("UPDATE devices SET agree_public = ?, sign_public = ? WHERE id = ?",
-                             (agree_public, sign_public, device_id))
+            self._db.execute("UPDATE devices SET agree_public = ?, sign_public = ?, kem_public = ?, dsa_public = ?, "
+                             "caps = ? WHERE id = ?", (agree_public, sign_public, kem_public, dsa_public, caps[:200],
+                                                     device_id))
 
     def device(self, device_id: str) -> Optional[dict[str, Any]]:
-        """A paired device {id, name, revoked, agree_public, sign_public}, or None (unknown, or pairing not
-        finished)."""
-        row = self._db.execute("SELECT id, name, revoked, agree_public, sign_public FROM devices WHERE id = ? "
-                               "AND sign_public IS NOT NULL", (device_id,)).fetchone()
+        """A paired device {id, name, revoked, agree_public, sign_public, kem_public, dsa_public, pq}, or None
+        (unknown, or pairing not finished). ``pq``: it paired in post-quantum mode (both extra keys are set)."""
+        row = self._db.execute("SELECT id, name, revoked, agree_public, sign_public, kem_public, dsa_public "
+                               "FROM devices WHERE id = ? AND sign_public IS NOT NULL", (device_id,)).fetchone()
         if row is None:
             return None
+        kem, dsa = row["kem_public"], row["dsa_public"]
         return {**dict(row), "revoked": bool(row["revoked"]), "agree_public": bytes(row["agree_public"]),
-                "sign_public": bytes(row["sign_public"])}
+                "sign_public": bytes(row["sign_public"]), "kem_public": bytes(kem) if kem else None,
+                "dsa_public": bytes(dsa) if dsa else None, "pq": bool(kem and dsa)}
 
     def mark_seen(self, device_id: str) -> None:
         """Remember when a device last made a valid call."""
@@ -302,9 +321,10 @@ class Store:
         return True
 
     def devices(self) -> list[dict[str, Any]]:
-        """All devices, newest first."""
-        rows = self._db.execute("SELECT id, name, created, last_seen, revoked FROM devices ORDER BY created DESC")
-        return [dict(r) for r in rows]
+        """All devices, newest first; ``pq``: paired in post-quantum mode; ``caps``: the capabilities it listed when pairing."""
+        rows = self._db.execute("SELECT id, name, created, last_seen, revoked, caps, kem_public IS NOT NULL AND "
+                                "dsa_public IS NOT NULL AS pq FROM devices ORDER BY created DESC")
+        return [{**dict(r), "pq": bool(r["pq"])} for r in rows]
 
     def revoke_device(self, device_id_prefix: str) -> int:
         """Revoke devices whose id starts with the given prefix and start a new KEK; returns how many."""

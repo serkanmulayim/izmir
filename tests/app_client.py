@@ -31,20 +31,31 @@ class Signer(httpx.Auth):
         timestamp, nonce = str(int(time.time()) + self.app.clock_offset), c.b64e(secrets.token_bytes(c.NONCE_BYTES))
         request.headers.update({"X-Izmir-Device": self.app.device_id, "X-Izmir-Time": timestamp,
                                 "X-Izmir-Nonce": nonce})
-        request.headers["X-Izmir-Signature"] = c.ecdsa_sign(self.app.sign_key, c.request_string(
-            request.method, request.url.raw_path.decode(), timestamp, nonce, request.content))
+        pq = self.app.pq  # a post-quantum pairing: both signatures, over the izmir/v2 strings
+        text = (c.pq_request_string if pq else c.request_string)(
+            request.method, request.url.raw_path.decode(), timestamp, nonce, request.content)
+        request.headers["X-Izmir-Signature"] = c.ecdsa_sign(self.app.sign_key, text)
+        if pq and self.app.send_pq_signature:
+            request.headers["X-Izmir-Signature-PQ"] = c.mldsa_sign(self.app.dsa_key, text)
         response = yield request
-        signature = response.headers.get("X-Izmir-Signature", "")
-        if not c.ecdsa_ok(self.app.server_key, c.response_string(nonce, response.status_code, response.content),
-                          signature):
+        answer = (c.pq_response_string if pq else c.response_string)(nonce, response.status_code, response.content)
+        if not c.ecdsa_ok(self.app.server_key, answer, response.headers.get("X-Izmir-Signature", "")):
             raise c.CryptoError(f"unsigned or changed answer (HTTP {response.status_code})")
+        if pq and not c.mldsa_ok(self.app.server_dsa, answer, response.headers.get("X-Izmir-Signature-PQ", "")):
+            raise c.CryptoError(f"answer without Izmir's ML-DSA signature (HTTP {response.status_code})")
 
 
 class App:
     """One paired app: its device id, its two key pairs (stand-ins for hardware-held keys) and the KEKs, talking
     to Izmir through an httpx.AsyncClient."""
 
-    def __init__(self, http, crypto) -> None:
+    def __init__(self, http, crypto, caps: Optional[list[str]] = None) -> None:
+        self.caps = caps  # capabilities the app lists when pairing (crypto.PQ_CAPS); None = an older app, no list
+        self.pq = False  # paired in post-quantum mode
+        self.send_pq_signature = True  # tests turn it off to send only the ECDSA signature
+        self.kem_key: Any = None  # post-quantum: the device's ML-KEM-1024 key (KEKs are also locked to it)
+        self.dsa_key: Any = None  # post-quantum: the device's ML-DSA-87 key (also signs every call)
+        self.server_dsa = b""  # post-quantum: Izmir's ML-DSA-87 public key, checked against the QR fingerprint
         self.http = http  # httpx.AsyncClient with base_url set
         if http is not None:
             http.headers["X-Izmir-Protocol"] = "1"  # the protocol this client speaks
@@ -64,39 +75,87 @@ class App:
         f: flags, s: passphrase salt or None}."""
         return self.c.parse_pairing(text)
 
+    def pq_capable(self) -> bool:
+        """True when this app lists both post-quantum capabilities."""
+        return all(cap in (self.caps or []) for cap in self.c.PQ_CAPS)
+
     async def pair(self, text: str, device_name: str = "device", code: Optional[str] = None,
-                   passphrase: Optional[str] = None):
+                   passphrase: Optional[str] = None, force_classic: bool = False,
+                   swap_keys: Optional[Any] = None, tamper: Optional[Any] = None):
         """Run the pairing handshake; on success keep the device id and KEKs and sign every later call.
-        ``passphrase``: typed by the user when the QR asks for one. Returns the httpx response."""
+        ``passphrase``: typed by the user when the QR asks for one. Post-quantum mode when the QR offers it and
+        the app lists both capabilities. ``force_classic``: a P-256 request anyway (a downgrade attempt).
+        ``swap_keys``: a function that changes the downloaded post-quantum keys, ``tamper``: one that changes the
+        pairing request before it is sent (an attacker on the path).
+        Returns the httpx response."""
         data = self.parse(text)
         psk = self.c.passphrase_key(passphrase, data["s"]) if passphrase is not None and data["s"] else b""
         self.server_key = data["k"]
+        headers = {"X-Izmir-Token": self.c.api_token(psk)} if psk else {}
         eph = ec.generate_private_key(ec.SECP256R1())
         epk = self.c.b64e(self.c.public_bytes(eph))
         es = self.c.ecdh(eph, self.c.load_public(self.server_key))
-        req = json.dumps({"code": code if code is not None else data["c"], "device_name": device_name,
-                          "agree_key": self.c.b64e(self.c.public_bytes(self.agree_key)),
-                          "sign_key": self.c.b64e(self.c.public_bytes(self.sign_key))}).encode()
-        box = self.c.seal(self.c.pair_req_key(es, psk), req, self.c.pair_req_aad(epk))
-        headers = {"X-Izmir-Token": self.c.api_token(psk)} if psk else {}
-        r = await self.http.post("/v1/pair", json={"epk": epk, "box": self.c.b64e(box)}, headers=headers)
+        fields = {"code": code if code is not None else data["c"], "device_name": device_name,
+                  "agree_key": self.c.b64e(self.c.public_bytes(self.agree_key)),
+                  "sign_key": self.c.b64e(self.c.public_bytes(self.sign_key))}
+        if self.caps is not None:
+            fields["caps"] = list(self.caps)
+        pq = data["q"] is not None and self.pq_capable() and not force_classic
+        if pq:
+            # Izmir's post-quantum keys are downloaded and must hash to the fingerprint from the QR; nothing is
+            # sealed to them before that check.
+            r = await self.http.get("/v1/pq-keys", headers=headers)
+            if r.status_code != 200:
+                return r
+            keys = swap_keys(r.json()) if swap_keys else r.json()
+            server_kem, server_dsa = self.c.b64d(keys["kem"]), self.c.b64d(keys["dsa"])
+            if self.c.pq_fingerprint(server_kem, server_dsa) != data["q"]:
+                raise self.c.CryptoError("Izmir's post-quantum keys do not match the QR")
+            import secrets as _secrets
+            self.kem_key = self.c.mlkem_private(_secrets.token_bytes(64))
+            self.dsa_key = self.c.mldsa_private(_secrets.token_bytes(32))
+            kem_eph = self.c.mlkem_private(_secrets.token_bytes(64))  # one-time ML-KEM key of this pairing
+            ps, kem_ct = self.c.mlkem_encapsulate(server_kem)
+            kem_ct, kem_epk = self.c.b64e(kem_ct), self.c.b64e(self.c.mlkem_public(kem_eph))
+            fields.update({"kem_key": self.c.b64e(self.c.mlkem_public(self.kem_key)),
+                           "dsa_key": self.c.b64e(self.c.mldsa_public(self.dsa_key))})
+            box = self.c.seal(self.c.pq_pair_req_key(es, ps, psk), json.dumps(fields).encode(),
+                              self.c.pq_pair_req_aad(epk, kem_ct, kem_epk))
+            body = {"epk": epk, "box": self.c.b64e(box), "pq": {"ct": kem_ct, "epk": kem_epk}}
+        else:
+            box = self.c.seal(self.c.pair_req_key(es, psk), json.dumps(fields).encode(), self.c.pair_req_aad(epk))
+            body = {"epk": epk, "box": self.c.b64e(box)}
+        r = await self.http.post("/v1/pair", json=tamper(body) if tamper else body, headers=headers)
         if r.status_code != 200:
             return r
         resp = r.json()
-        resp_key = self.c.pair_resp_key(es, self.c.ecdh(eph, self.c.load_public(self.c.b64d(resp["epk"]))), psk)
-        self.paired = json.loads(self.c.unseal(resp_key, self.c.b64d(resp["box"]),
-                                               self.c.pair_resp_aad(epk, resp["epk"])))
+        ee = self.c.ecdh(eph, self.c.load_public(self.c.b64d(resp["epk"])))
+        if pq:
+            pe = self.c.mlkem_decapsulate(kem_eph, self.c.b64d(resp["pq"]["ct"]))
+            resp_key = self.c.pq_pair_resp_key(es, ee, ps, pe, psk)
+            resp_aad = self.c.pq_pair_resp_aad(epk, resp["epk"], kem_ct, kem_epk, resp["pq"]["ct"], list(self.caps))
+        else:
+            resp_key, resp_aad = self.c.pair_resp_key(es, ee, psk), self.c.pair_resp_aad(epk, resp["epk"])
+        self.paired = json.loads(self.c.unseal(resp_key, self.c.b64d(resp["box"]), resp_aad))
         self.device_id = self.paired["device_id"]
+        self.pq, self.server_dsa = pq, (server_dsa if pq else b"")
         self.http.auth = Signer(self)
         self._take_keys(self.paired)
         return r
 
     def _take_keys(self, data: dict[str, Any]) -> None:
-        """Unlock the KEKs of a pairing or /v1/keys answer with the key-agreement key."""
-        wrap = self.c.kek_wrap_key(self.c.ecdh(self.agree_key, self.c.load_public(self.c.b64d(data["epk"]))))
+        """Unlock the KEKs of a pairing or /v1/keys answer with the key-agreement key (post-quantum: with both
+        key-agreement keys; an answer without the ML-KEM part is refused)."""
+        shared = self.c.ecdh(self.agree_key, self.c.load_public(self.c.b64d(data["epk"])))
+        if self.pq:
+            if "pq" not in data:
+                raise self.c.CryptoError("keys for a post-quantum device without the ML-KEM part")
+            wrap = self.c.pq_kek_wrap_key(shared, self.c.mlkem_decapsulate(self.kem_key, self.c.b64d(data["pq"]["ct"])))
+            aad = self.c.pq_device_kek_aad
+        else:
+            wrap, aad = self.c.kek_wrap_key(shared), self.c.device_kek_aad
         for item in data["keys"]:
-            self.keks[item["id"]] = self.c.unseal(wrap, self.c.b64d(item["key"]),
-                                                  self.c.device_kek_aad(item["id"], self.device_id))
+            self.keks[item["id"]] = self.c.unseal(wrap, self.c.b64d(item["key"]), aad(item["id"], self.device_id))
         self.current = data["current"]
 
     async def refresh_keys(self) -> None:

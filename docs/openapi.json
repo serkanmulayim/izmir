@@ -115,6 +115,62 @@
         }
       }
     },
+    "/v1/pq-keys": {
+      "get": {
+        "operationId": "pq_keys",
+        "summary": "Izmir's post-quantum public keys (the app checks them against the fingerprint in the QR); 404 when this Izmir's Python lacks the algorithms",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PqKeys"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/profiles": {
       "get": {
         "operationId": "list_profiles",
@@ -134,6 +190,9 @@
           },
           {
             "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/SignaturePq"
           }
         ],
         "responses": {
@@ -151,7 +210,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -202,6 +267,9 @@
           },
           {
             "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/SignaturePq"
           }
         ],
         "responses": {
@@ -219,7 +287,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -272,6 +346,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           }
         ],
@@ -290,7 +367,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -371,6 +454,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           }
         ],
@@ -389,7 +475,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -462,6 +554,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           }
         ],
@@ -480,7 +575,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -543,6 +644,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           },
           {
@@ -567,7 +671,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -640,6 +750,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           },
           {
@@ -667,7 +780,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -740,6 +859,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           },
           {
@@ -761,7 +883,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -822,6 +950,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           },
           {
@@ -843,7 +974,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -936,6 +1073,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           }
         ],
@@ -954,7 +1094,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -1057,6 +1203,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           },
           {
@@ -1081,7 +1230,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -1154,6 +1309,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           },
           {
@@ -1176,7 +1334,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -1239,6 +1403,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           },
           {
@@ -1263,7 +1430,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -1377,6 +1550,9 @@
             "$ref": "#/components/parameters/Signature"
           },
           {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
             "$ref": "#/components/parameters/profile"
           },
           {
@@ -1398,7 +1574,13 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
               }
             }
           },
@@ -1540,12 +1722,17 @@
               "max",
               "deprecated"
             ]
+          },
+          "post_quantum": {
+            "type": "boolean",
+            "description": "this Izmir pairs phones that support it in post-quantum mode (false: its Python lacks the algorithms)"
           }
         },
         "required": [
           "server",
           "version",
-          "protocol"
+          "protocol",
+          "post_quantum"
         ]
       },
       "PairBoxes": {
@@ -1558,11 +1745,44 @@
           "box": {
             "type": "string",
             "description": "AES-256-GCM sealed JSON: IV | ciphertext | tag, base64url"
+          },
+          "pq": {
+            "type": "object",
+            "properties": {
+              "ct": {
+                "type": "string",
+                "description": "ML-KEM-1024 ciphertext: in the request for Izmir's ML-KEM key, in the answer for the app's one-time ML-KEM key"
+              },
+              "epk": {
+                "type": "string",
+                "description": "request only: the app's one-time ML-KEM-1024 public key"
+              }
+            },
+            "required": [
+              "ct"
+            ]
           }
         },
         "required": [
           "epk",
           "box"
+        ]
+      },
+      "PqKeys": {
+        "type": "object",
+        "properties": {
+          "kem": {
+            "type": "string",
+            "description": "Izmir's ML-KEM-1024 public key (1568 bytes)"
+          },
+          "dsa": {
+            "type": "string",
+            "description": "Izmir's ML-DSA-87 public key (2592 bytes)"
+          }
+        },
+        "required": [
+          "kem",
+          "dsa"
         ]
       },
       "Keys": {
@@ -1576,6 +1796,18 @@
             "type": "string",
             "description": "Izmir's one-time public key for this delivery"
           },
+          "pq": {
+            "type": "object",
+            "properties": {
+              "ct": {
+                "type": "string",
+                "description": "post-quantum devices only: ML-KEM-1024 ciphertext for the device's ML-KEM key"
+              }
+            },
+            "required": [
+              "ct"
+            ]
+          },
           "keys": {
             "type": "array",
             "items": {
@@ -1586,7 +1818,7 @@
                 },
                 "key": {
                   "type": "string",
-                  "description": "KEK sealed with HKDF(ECDH(x, agreement key), \"kek\")"
+                  "description": "KEK sealed with HKDF(ECDH(x, agreement key), \"kek\"); for a post-quantum device with HKDF-SHA384(ECDH secret + ML-KEM secret, \"kek\")"
                 }
               },
               "required": [
@@ -2036,7 +2268,16 @@
         "schema": {
           "type": "string"
         },
-        "description": "ECDSA P-256/SHA-256 (DER, base64url) by the device's signing key over izmir/v1|req|METHOD|path?query|time|nonce|body hash"
+        "description": "ECDSA P-256/SHA-256 (DER, base64url) by the device's signing key over izmir/v1|req|METHOD|path?query|time|nonce|body hash (a post-quantum device: over izmir/v2|req|…, with a SHA-384 body hash)"
+      },
+      "SignaturePq": {
+        "name": "X-Izmir-Signature-PQ",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Post-quantum devices only, and required for them: ML-DSA-87 (base64url) by the device's ML-DSA key over the same izmir/v2|req|… string"
       },
       "Token": {
         "name": "X-Izmir-Token",

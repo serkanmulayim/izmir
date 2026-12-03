@@ -27,6 +27,8 @@ ROUTES: tuple[Route, ...] = (
           (403,)),
     Route("POST", "/v1/pair", "pair", False, "Pairing handshake (sealed boxes; see the encryption and pairing "
           "protocol)", "PairBoxes", "PairBoxes", (400, 403, 429)),
+    Route("GET", "/v1/pq-keys", "pq_keys", False, "Izmir's post-quantum public keys (the app checks them against "
+          "the fingerprint in the QR); 404 when this Izmir's Python lacks the algorithms", None, "PqKeys", (403, 404)),
     Route("GET", "/v1/profiles", "list_profiles", True, "Profiles this Hermes serves", None, "Profiles"),
     Route("GET", "/v1/keys", "keys", True, "Every KEK, locked to this device's agreement key", None, "Keys"),
     Route("PATCH", "/v1/p/{profile}", "rename_profile", True, "Rename a profile for every device", "ProfileRename",
@@ -80,13 +82,25 @@ SCHEMAS: dict[str, Any] = {
                    "server_time": {"type": "integer", "description": "only with bad_time"}}, ["error"]),
     "Health": _obj({"server": {"const": "izmir"}, "version": _STR,
                     "protocol": _obj({"min": {"type": "integer"}, "max": {"type": "integer"},
-                                      "deprecated": {"type": "array", "items": {"type": "integer"}}})}),
+                                      "deprecated": {"type": "array", "items": {"type": "integer"}}}),
+                    "post_quantum": {"type": "boolean", "description": "this Izmir pairs phones that support it "
+                                     "in post-quantum mode (false: its Python lacks the algorithms)"}}),
     "PairBoxes": _obj({"epk": {**_B64, "description": "one-time public key, uncompressed P-256, base64url"},
-                       "box": {**_B64, "description": "AES-256-GCM sealed JSON: IV | ciphertext | tag, base64url"}}),
+                       "box": {**_B64, "description": "AES-256-GCM sealed JSON: IV | ciphertext | tag, base64url"},
+                       "pq": _obj({"ct": {**_B64, "description": "ML-KEM-1024 ciphertext: in the request for "
+                                          "Izmir's ML-KEM key, in the answer for the app's one-time ML-KEM key"},
+                                   "epk": {**_B64, "description": "request only: the app's one-time ML-KEM-1024 "
+                                           "public key"}}, ["ct"])}, ["epk", "box"]),
+    "PqKeys": _obj({"kem": {**_B64, "description": "Izmir's ML-KEM-1024 public key (1568 bytes)"},
+                    "dsa": {**_B64, "description": "Izmir's ML-DSA-87 public key (2592 bytes)"}}),
     "Keys": _obj({"current": {**_STR, "description": "id of the KEK for new items"},
                   "epk": {**_B64, "description": "Izmir's one-time public key for this delivery"},
+                  "pq": _obj({"ct": {**_B64, "description": "post-quantum devices only: ML-KEM-1024 ciphertext for "
+                                     "the device's ML-KEM key"}}),
                   "keys": {"type": "array", "items": _obj({"id": _STR, "key": {
-                      **_B64, "description": "KEK sealed with HKDF(ECDH(x, agreement key), \"kek\")"}})}}),
+                      **_B64, "description": "KEK sealed with HKDF(ECDH(x, agreement key), \"kek\"); for a "
+                      "post-quantum device with HKDF-SHA384(ECDH secret + ML-KEM secret, \"kek\")"}})}},
+                 ["current", "epk", "keys"]),
     "Profile": _obj({"id": _STR, "name": _STR, "voice": {"type": "boolean"}}, ["id", "name"]),
     "Profiles": _obj({"profiles": {"type": "array", "items": _ref("Profile")}}),
     "ProfileRename": _obj({"name": {**_STR, "description": "1-40 characters after trimming"}}),
@@ -132,7 +146,11 @@ _PARAMS: dict[str, Any] = {
               "description": "16 random bytes, base64url, never reused"},
     "Signature": {"name": "X-Izmir-Signature", "in": "header", "required": True, "schema": _STR,
                   "description": "ECDSA P-256/SHA-256 (DER, base64url) by the device's signing key over "
-                                 "izmir/v1|req|METHOD|path?query|time|nonce|body hash"},
+                                 "izmir/v1|req|METHOD|path?query|time|nonce|body hash (a post-quantum device: "
+                                 "over izmir/v2|req|…, with a SHA-384 body hash)"},
+    "SignaturePq": {"name": "X-Izmir-Signature-PQ", "in": "header", "required": False, "schema": _STR,
+                    "description": "Post-quantum devices only, and required for them: ML-DSA-87 (base64url) by the "
+                                   "device's ML-DSA key over the same izmir/v2|req|… string"},
     "Token": {"name": "X-Izmir-Token", "in": "header", "required": False, "schema": _STR,
               "description": "Only when Izmir has a pairing passphrase: base64url of HKDF(passphrase key, "
                              "\"api-token\"). Without it, 403 passphrase_required. Health may instead be signed "
@@ -154,7 +172,11 @@ _PARAMS: dict[str, Any] = {
 }
 
 _RESPONSE_SIGNATURE = {"X-Izmir-Signature": {
-    "schema": _STR, "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"}}
+    "schema": _STR, "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash "
+                                   "(to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"},
+    "X-Izmir-Signature-PQ": {
+    "schema": _STR, "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same "
+                                   "izmir/v2|resp|… string"}}
 
 
 def _content(schema: str) -> dict[str, Any]:
@@ -168,7 +190,8 @@ def _operation(route: Route) -> dict[str, Any]:
     """The OpenAPI operation of one route."""
     params = [{"$ref": "#/components/parameters/Protocol"}] if route.path != "/v1/health" else []
     if route.signed:
-        params += [{"$ref": f"#/components/parameters/{n}"} for n in ("Device", "Time", "Nonce", "Signature")]
+        params += [{"$ref": f"#/components/parameters/{n}"} for n in ("Device", "Time", "Nonce", "Signature",
+                                                                    "SignaturePq")]
     else:
         params.append({"$ref": "#/components/parameters/Token"})
     for name in ("profile", "item_id"):

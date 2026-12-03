@@ -36,6 +36,8 @@ PINNED = "Izmir's own certificate, by its fingerprint in the QR (certificate pin
 PUBLIC = "the proxy's public certificate (checked against public certificate authorities)"
 PASSPHRASE_HELP = ("Typed in the app when a phone pairs, so a QR alone can't pair; it never crosses the network. "
                    "Longer is stronger: four or more random words.")
+PQ_MISSING = ("this Hermes's Python cannot do ML-KEM and ML-DSA (its `cryptography` needs OpenSSL 3.5 or newer); "
+              "update Hermes")
 PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")  # Hermes's rule for profile names (skips e.g. .deleted)
 
 
@@ -231,6 +233,15 @@ def _ask(question: str) -> bool:
 
 
 
+def post_quantum_line() -> str:
+    """Whether this Izmir pairs phones in post-quantum mode, for `status` (there is no setting: it depends only on
+    what this Hermes's Python can do)."""
+    if crypto.pq_available():
+        return (f"on for every phone that supports it (Android 17+, iOS 26+); others pair with P-256 "
+                f"(each phone's mode: {_cmd()} devices)")
+    return f"not available, every phone pairs with P-256: {PQ_MISSING}"
+
+
 def print_pair_code(store: Store) -> str:
     """Create a pairing code, print its QR and pairing text; returns the code."""
     code = store.new_pair_code()
@@ -238,13 +249,18 @@ def print_pair_code(store: Store) -> str:
     passphrase = load_passphrase()
     text = crypto.pairing_text(shared.get("app_address", ""), code, store.keyring.public,
                                store.keyring.tls_fingerprint, crypto.QR_TLS_PROXY if shared.get("tls_proxy") else 0,
-                               passphrase[0] if passphrase else None)
+                               passphrase[0] if passphrase else None,
+                               store.keyring.pq_fingerprint if crypto.pq_available() else None)
     print()
     print(qr.terminal(text))
     print(f"  Scan this in your Izmir app, or paste the text:\n\n  {text}\n")
     print(f"  Valid for {PAIR_CODE_TTL_S // 60} minutes, single use. Pairs with every Izmir profile of this Hermes.")
     if passphrase:
         print("  The app asks for the pairing passphrase.")
+    if crypto.pq_available():
+        print("  Phones that support it (Android 17+, iOS 26+) pair in post-quantum mode, others with P-256.")
+    else:
+        print(f"  Every phone pairs with P-256: {PQ_MISSING}.")
     if not shared.get("app_address"):
         print(f"  No address for apps is set, so the app will ask for it. Set it once with "
               f"`{_cmd()} setup --app-address <host:port>`.")
@@ -662,6 +678,7 @@ def handle(args: argparse.Namespace) -> None:
                 print("Apps trust:       " + (PUBLIC if shared["tls_proxy"] else PINNED))
                 print("HTTPS self-check: " + https_check_line(shared))
             print("Passphrase:       " + ("set" if load_passphrase() else f"none (add one: {_cmd()} passphrase)"))
+            print("Post-quantum:     " + post_quantum_line())
             print("Home chat:        " + home_line())
             print("Voice messages:   " + voice_line())
             print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")
@@ -700,7 +717,7 @@ def handle(args: argparse.Namespace) -> None:
                 print(f"No paired devices. Run `{_cmd()} pair`.")
             for d in rows:
                 state = "revoked" if d["revoked"] else f"last seen {_ago(d['last_seen'])}"
-                print(f"  {d['id'][:12]}  {d['name']:<24}  {state}")
+                print(f"  {d['id'][:12]}  {d['name']:<24}  {'post-quantum' if d['pq'] else 'P-256':<12}  {state}")
         elif args.izmir_cmd == "revoke":
             count = store.revoke_device(args.device_id)
             print(f"Revoked {count} device(s); new messages use a new key." if count

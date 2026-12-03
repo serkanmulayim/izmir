@@ -27,8 +27,95 @@ def _hex(n: int, size: int) -> bytes:
     return bytes((n + i) % 256 for i in range(size))
 
 
-def build(c) -> dict:
-    """Every vector, computed with crypto module ``c``."""
+def _reuse(previous: dict, name: str, valid, make):
+    """A value that cannot be recomputed (ML-KEM ciphertexts and ML-DSA signatures are random): the one already in
+    vectors.json while ``valid(value)`` holds, otherwise a new one from ``make()``."""
+    value = previous.get(name)
+    try:
+        if value is not None and valid(value):
+            return value
+    except Exception:
+        pass
+    return make()
+
+
+def build_pq(c, previous: dict, es: bytes, ee: bytes, app_epk: str, server_epk: str, agree_key, sign_key,
+             server_static, wrap_eph, psk: bytes, salt: bytes) -> dict:
+    """The post-quantum vectors: fixed seeds for every ML-KEM-1024 and ML-DSA-87 key; the P-256 values are the ones
+    of the "pairing" vectors. ``previous``: this section of the current vectors.json (see [_reuse])."""
+    server_kem, server_dsa = c.mlkem_private(_hex(1, 64)), c.mldsa_private(_hex(2, 32))
+    app_kem = c.mlkem_private(_hex(3, 64))  # the app's one-time ML-KEM key of one pairing
+    device_kem, device_dsa = c.mlkem_private(_hex(4, 64)), c.mldsa_private(_hex(5, 32))
+    kem_epk = c.b64e(c.mlkem_public(app_kem))
+    fingerprint = c.pq_fingerprint(c.mlkem_public(server_kem), c.mldsa_public(server_dsa))
+
+    def ciphertext(name: str, private) -> tuple[str, bytes]:
+        """(base64url ciphertext for ``private``'s public key, its secret), kept from the current file if valid."""
+        text = _reuse(previous, name, lambda t: len(c.mlkem_decapsulate(private, c.b64d(t))) == 32,
+                      lambda: c.b64e(c.mlkem_encapsulate(c.mlkem_public(private))[1]))
+        return text, c.mlkem_decapsulate(private, c.b64d(text))
+
+    def signature(name: str, private, text: str) -> str:
+        """base64url ML-DSA signature of ``text``, kept from the current file if valid."""
+        public = c.mldsa_public(private)
+        return _reuse(previous, name, lambda sig: c.mldsa_ok(public, text, sig), lambda: c.mldsa_sign(private, text))
+
+    kem_ct, ps = ciphertext("kem_ct", server_kem)
+    server_kem_ct, pe = ciphertext("server_kem_ct", app_kem)
+    req_key, resp_key = c.pq_pair_req_key(es, ps), c.pq_pair_resp_key(es, ee, ps, pe)
+    req_aad = c.pq_pair_req_aad(app_epk, kem_ct, kem_epk)
+    caps = list(c.PQ_CAPS)
+    resp_aad = c.pq_pair_resp_aad(app_epk, server_epk, kem_ct, kem_epk, server_kem_ct, caps)
+    req = json.dumps({"code": "ABCD-EFGH", "device_name": "Pixel", "agree_key": c.b64e(c.public_bytes(agree_key)),
+                      "sign_key": c.b64e(c.public_bytes(sign_key)), "kem_key": c.b64e(c.mlkem_public(device_kem)),
+                      "dsa_key": c.b64e(c.mldsa_public(device_dsa)), "caps": caps},
+                     separators=(",", ":"))
+    resp = json.dumps({"device_id": "dev-1"}, separators=(",", ":"))
+    # Key delivery: the P-256 one-time key of the "pairing" vectors and an ML-KEM ciphertext for the device's key.
+    kek_id, kek = "0011223344556677", _hex(20, 32)
+    kek_ct, kek_secret = ciphertext("kek_ct", device_kem)
+    wrap_key = c.pq_kek_wrap_key(c.ecdh(wrap_eph, agree_key.public_key()), kek_secret)
+    path, stamp, nonce = "/v1/p/default/cards/msg-00000001/answer?x=1", "1000", c.b64e(_hex(210, 16))
+    req_body, resp_body = b'{"value":"yes"}', b'{"message":{"id":"msg-00000001"}}'
+    req_text = c.pq_request_string("POST", path, stamp, nonce, req_body)
+    resp_text = c.pq_response_string(nonce, 200, resp_body)
+    return {
+        "hkdf": {"ikm": _hex(7, 32).hex(), "info": "device", "okm": c.pq_hkdf(_hex(7, 32), "device").hex()},
+        "server_kem_seed": _hex(1, 64).hex(), "server_kem_public": c.b64e(c.mlkem_public(server_kem)),
+        "server_dsa_seed": _hex(2, 32).hex(), "server_dsa_public": c.b64e(c.mldsa_public(server_dsa)),
+        "fingerprint": fingerprint.hex(),
+        "pairing_text": c.pairing_text("192.168.1.30:8790", "ABCD-EFGH", c.public_bytes(server_static),
+                                       _hex(200, 32), pq_fingerprint=fingerprint),
+        "pairing_text_passphrase": c.pairing_text("192.168.1.30:8790", "ABCD-EFGH", c.public_bytes(server_static),
+                                                  _hex(200, 32), salt=salt, pq_fingerprint=fingerprint),
+        "app_kem_seed": _hex(3, 64).hex(), "kem_epk": kem_epk,
+        "device_kem_seed": _hex(4, 64).hex(), "device_kem_public": c.b64e(c.mlkem_public(device_kem)),
+        "device_dsa_seed": _hex(5, 32).hex(), "device_dsa_public": c.b64e(c.mldsa_public(device_dsa)),
+        "caps": caps, "kem_ct": kem_ct, "ps": ps.hex(), "server_kem_ct": server_kem_ct, "pe": pe.hex(),
+        "req_aad": req_aad, "resp_aad": resp_aad, "req_key": req_key.hex(), "resp_key": resp_key.hex(),
+        "req_key_passphrase": c.pq_pair_req_key(es, ps, psk).hex(),
+        "resp_key_passphrase": c.pq_pair_resp_key(es, ee, ps, pe, psk).hex(),
+        "request": req, "response": resp,
+        "req_box": c.b64e(c.seal(req_key, req.encode(), req_aad, _hex(130, 12))),
+        "resp_box": c.b64e(c.seal(resp_key, resp.encode(), resp_aad, _hex(140, 12))),
+        "kek_ct": kek_ct, "kek_secret": kek_secret.hex(), "kek_wrap_key": wrap_key.hex(),
+        "kek_for_device_aad": c.pq_device_kek_aad(kek_id, "dev-1"),
+        "keks_for_device": {"epk": c.b64e(c.public_bytes(wrap_eph)), "pq": {"ct": kek_ct}, "keys": [{
+            "id": kek_id, "key": c.b64e(c.seal(wrap_key, kek, c.pq_device_kek_aad(kek_id, "dev-1"), _hex(150, 12)))}]},
+        "signing": {
+            "method": "POST", "path": path, "time": stamp, "nonce": nonce, "body": req_body.decode(),
+            "body_hash": c.pq_body_hash(req_body), "request_string": req_text,
+            "request_signature": c.ecdsa_sign(sign_key, req_text),
+            "request_signature_pq": signature("request_signature_pq", device_dsa, req_text),
+            "status": 200, "response_body": resp_body.decode(), "response_string": resp_text,
+            "response_signature": c.ecdsa_sign(server_static, resp_text),
+            "response_signature_pq": signature("response_signature_pq", server_dsa, resp_text)},
+    }
+
+
+def build(c, previous: dict | None = None) -> dict:
+    """Every vector, computed with crypto module ``c``. ``previous``: the current vectors.json; its random
+    post-quantum values are kept while they are valid, so the file stays the same from run to run."""
     from cryptography.hazmat.primitives.asymmetric import ec
     v: dict = {}
     key, iv = _hex(1, 32), _hex(100, 12)
@@ -119,12 +206,20 @@ def build(c) -> dict:
         "request_signature": c.ecdsa_sign(sign_key, req_text), "status": 200, "response_body": resp_body.decode(),
         "response_string": resp_text, "response_signature": c.ecdsa_sign(server_static, resp_text),
     }
+    # Post-quantum mode: the same P-256 keys, plus ML-KEM-1024 and ML-DSA-87 (skipped where they are missing).
+    if c.pq_available():
+        old = dict((previous or {}).get("post_quantum") or {})
+        old.update(old.pop("signing", None) or {})  # _reuse looks names up in one flat dict
+        v["post_quantum"] = build_pq(c, old, es, ee, app_epk, server_epk, agree_key, sign_key, server_static,
+                                     wrap_eph, psk, salt)
+    elif previous and "post_quantum" in previous:
+        v["post_quantum"] = previous["post_quantum"]
     return v
 
 
 def check(c, vectors: dict) -> None:
     """Recompute every vector and compare; also decrypt the sealed values back."""
-    assert build(c) == vectors, "crypto output differs from tests/vectors.json"
+    assert build(c, vectors) == vectors, "crypto output differs from tests/vectors.json"
     m = vectors["message"]
     plain = c.open_envelope(m["envelope"], {m["kek_id"]: bytes.fromhex(m["kek"])}.get,
                             lambda k: c.msg_aad(m["conversation_id"], m["message_id"], m["sender"], m["type"], k))
@@ -139,9 +234,22 @@ def check(c, vectors: dict) -> None:
     pp = vectors["passphrase"]
     assert unicodedata.normalize("NFKC", pp["passphrase"]).strip() == pp["normalized"]
     assert c.parse_pairing(pp["pairing_text"])["s"].hex() == pp["salt"]
+    if c.pq_available():
+        q = vectors["post_quantum"]
+        parsed = c.parse_pairing(q["pairing_text_passphrase"])
+        assert parsed["q"].hex() == q["fingerprint"] and parsed["s"].hex() == pp["salt"]
+        assert c.parse_pairing(q["pairing_text"])["q"].hex() == q["fingerprint"]
+        assert c.pq_fingerprint(c.b64d(q["server_kem_public"]), c.b64d(q["server_dsa_public"])).hex() == q["fingerprint"]
+        assert c.unseal(bytes.fromhex(q["req_key"]), c.b64d(q["req_box"]), q["req_aad"]).decode() == q["request"]
+        qs = q["signing"]
+        for public, text, name in ((q["device_dsa_public"], qs["request_string"], "request_signature_pq"),
+                                   (q["server_dsa_public"], qs["response_string"], "response_signature_pq")):
+            assert c.mldsa_ok(c.b64d(public), text, qs[name])
+            assert not c.mldsa_ok(c.b64d(public), text + "x", qs[name])
 
 
 if __name__ == "__main__":
     out = HERE / "vectors.json"
-    out.write_text(json.dumps(build(load_crypto()), indent=2) + "\n")
+    old = json.loads(out.read_text()) if out.exists() else None
+    out.write_text(json.dumps(build(load_crypto(), old), indent=2) + "\n")
     print(f"wrote {out}", file=sys.stderr)

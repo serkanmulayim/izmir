@@ -20,7 +20,7 @@ hermes izmir pair                              # QR for your app: one use, 5 min
 
 # day to day
 hermes izmir status                            # shared settings, this profile on/off, a live HTTPS self-check
-hermes izmir devices                           # paired phones
+hermes izmir devices                           # paired phones, each with its mode (post-quantum or P-256)
 hermes izmir revoke <id>                       # lock a phone out now; also starts a new encryption key
 hermes izmir passphrase [--remove]             # set, change or remove the pairing passphrase
 hermes izmir home [on|off] [--name <title>]    # the home chat for cron results and `hermes send` (section 4)
@@ -70,12 +70,31 @@ With route 3, HTTPS ends at the proxy, but content stays end-to-end encrypted an
 signed, so the proxy cannot read or forge them. There is no certificate to deploy: the proxy provides it. Apps
 choose how to trust the server when they pair, so switching to or from route 3 means pairing again.
 
+### Post-quantum
+
+There is no setting and no setup question. Every pairing QR offers post-quantum mode, and each phone gets the
+best mode it supports ([the two modes](encryption-and-pairing-protocol.md#the-two-modes)):
+
+| Phone | Pairs with |
+|---|---|
+| Android 17 or newer, iOS 26 or newer, current app | ML-KEM-1024 and ML-DSA-87 next to P-256 (post-quantum mode) |
+| An older system | P-256, from the same QR; the app says that the pairing is not post-quantum |
+| Purpie 0.0.1 | cannot read the new QR: update the app |
+
+- `hermes izmir devices` shows each phone's mode; `hermes izmir status` shows whether this Hermes can do it.
+- A phone paired with P-256 stays that way until it pairs again (in the app: Settings, the Hermes, Pair again);
+  then revoke its old entry.
+- A Hermes whose Python `cryptography` lacks ML-KEM and ML-DSA (it needs OpenSSL 3.5 or newer) works as before
+  post-quantum mode existed: P-256 for every phone. `status` and the log say why.
+- What this protects and what it does not: [security](security.md#26-an-attacker-who-can-break-elliptic-curve-cryptography).
+
 ## 3. Pairing
 
 `hermes izmir pair` prints a QR and the same content as text (`izmir1.…`). Scan it in the app, or paste the text.
 One QR covers every served profile; it works once, for 5 minutes. Each phone pairs with its own QR and can be
 revoked on its own. With a pairing passphrase, type it in the app too; longer is stronger (four or more random
-words). The handshake: [pairing](encryption-and-pairing-protocol.md#4-pairing).
+words). The same QR pairs phones on every system, each in the best mode it supports
+([post-quantum](#post-quantum)). The handshake: [pairing](encryption-and-pairing-protocol.md#4-pairing).
 
 ## 4. Home chat
 

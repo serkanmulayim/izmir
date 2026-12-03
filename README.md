@@ -17,6 +17,8 @@ flowchart LR
   proxy such as Cloudflare Tunnel.
 - QR pairing, with an optional passphrase; every call signed by a key held in the phone's hardware, every answer
   signed by Izmir; revoke any device at once.
+- Post-quantum mode for every phone that supports it (Android 17+, iOS 26+): ML-KEM-1024 and ML-DSA-87 next to P-256
+  ([the two modes](docs/chapters/encryption-and-pairing-protocol.md#the-two-modes)).
 - One listener per Hermes, shared by every served profile; each profile keeps its own chats.
 - Sync with no loss while offline, delivery status, typing, approval and question cards, files both ways.
 - A home chat for cron results (`deliver: izmir`) and `hermes send --to izmir`.

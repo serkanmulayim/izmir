@@ -25,10 +25,40 @@
   and never sent ([passphrase](#passphrase)).
 - The requests themselves are listed in the [API](api.md).
 
+### The two modes
+
+A device pairs in one of two modes and keeps that mode until it pairs again. There is no setting: Izmir offers
+post-quantum mode in every QR, and each device gets the best mode it supports. Message, title and file
+encryption ([section 3](#3-encryption)) is the same in both; the modes differ only in how keys are agreed and
+how requests and responses are signed.
+
+| | **P-256 mode** | **Post-quantum mode** |
+|---|---|---|
+| Used by | A device that lists no [capabilities](#capabilities): a phone older than Android 17 or iOS 26, or an older app version | A device that lists the capabilities `ml-kem-1024` and `ml-dsa-87` (Android 17 or newer, iOS 26 or newer) |
+| Key agreement | ECDH on P-256 | ECDH on P-256 **and** ML-KEM-1024; both secrets go into every derived key |
+| Signatures | ECDSA on P-256 | ECDSA on P-256 **and** ML-DSA-87, over the same string; both are checked |
+| Hash and HKDF | SHA-256 | SHA-384 |
+| Version string in AADs and signed strings | `izmir/v1` | `izmir/v2` |
+| Extra wire fields | none | `pq` objects and the `X-Izmir-Signature-PQ` header |
+
+Post-quantum mode is a hybrid: it adds ML-KEM-1024 (FIPS 203) and ML-DSA-87 (FIPS 204) to the P-256 steps and
+removes none of them, so an attacker has to break both families. Each section below describes P-256 mode first
+and then, under a heading that names post-quantum mode, only what that mode adds or changes.
+
+Rules that hold across the modes:
+
+- Protection is per device. A P-256 pairing is always accepted; `hermes izmir devices` and the app's Settings
+  show each device's mode.
+- A device paired in post-quantum mode is never accepted or served in P-256 mode.
+- A device paired in P-256 mode stays in it until it pairs again.
+- A Hermes whose Python cannot do ML-KEM or ML-DSA (its `cryptography` needs OpenSSL 3.5 or newer) works in
+  P-256 mode only: the QR has no fingerprint, `hermes izmir status` and the log say why.
+
 ## 2. Keys
 
-All public-key operations use the P-256 elliptic curve (ECDH for key agreement, ECDSA with SHA-256 for
-signatures); all encryption is AES-256-GCM. HKDF is HKDF-SHA256 with salt `izmir/v1` and a 32-byte output.
+All encryption is AES-256-GCM. In [P-256 mode](#the-two-modes) all public-key operations use the P-256 elliptic
+curve (ECDH for key agreement, ECDSA with SHA-256 for signatures), and HKDF is HKDF-SHA256 with salt `izmir/v1`
+and a 32-byte output. These keys exist in both modes:
 
 | Key | Type | Held by | Purpose |
 |---|---|---|---|
@@ -42,6 +72,25 @@ signatures); all encryption is AES-256-GCM. HKDF is HKDF-SHA256 with salt `izmir
 | **One-time keys** `e`, `s`, `x` | P-256 key pairs, used once | `e`: the app; `s`, `x`: Izmir. The private half is discarded after one use; the **public** half travels as `epk` | Pairing (`e`, `s`) and KEK delivery (`x`) |
 
 The private halves of the agreement and signing keys never leave the app's hardware.
+
+### Keys in post-quantum mode
+
+[Post-quantum mode](#the-two-modes) keeps every key above and adds the keys below. Its HKDF is HKDF-SHA384 with
+salt `izmir/v2` and a 32-byte output. ML-KEM is a key encapsulation mechanism: **encapsulating** to a public key
+gives a 32-byte secret and a ciphertext, and only the private key gets the same secret back from the ciphertext
+(**decapsulating**).
+
+| Key | Type | Held by | Purpose |
+|---|---|---|---|
+| **Izmir's ML-KEM key** | ML-KEM-1024 key pair, long-term | Izmir (`server_mlkem.key`); public half from `GET /v1/pq-keys` | Second secret of the pairing request |
+| **Izmir's ML-DSA key** | ML-DSA-87 key pair, long-term | Izmir (`server_mldsa.key`); public half from `GET /v1/pq-keys` | Second signature on every response to a post-quantum device |
+| **Device ML-KEM key** | ML-KEM-1024 key pair, long-term, one per app | iOS: Secure Enclave. Android: software key, stored encrypted by a hardware-held AES key (Android has no ML-KEM). Izmir keeps the **public** half | Second secret of every KEK delivery |
+| **Device ML-DSA key** | ML-DSA-87 key pair, long-term, one per app | iOS: Secure Enclave. Android: the Keystore where its hardware supports ML-DSA, otherwise stored like the ML-KEM key. Izmir keeps the **public** half | Second signature on every request |
+| **One-time ML-KEM key** `m` | ML-KEM-1024 key pair, used once | The app; the public half travels as `pq.epk` | Second secret of the pairing response |
+
+Public key sizes: ML-KEM-1024 1568 bytes (ciphertext 1568 bytes), ML-DSA-87 2592 bytes (signature 4627 bytes).
+The QR carries a 48-byte **fingerprint** of Izmir's two keys instead of the keys:
+`SHA-384(ML-KEM public key ‖ ML-DSA public key)`.
 
 ```mermaid
 flowchart LR
@@ -58,6 +107,9 @@ flowchart LR
 Every encryption is **AES-256-GCM** with a 12-byte random IV and a 16-byte tag. A sealed blob is
 `IV | ciphertext | tag`, sent as base64url without padding. Every blob has an **AAD** (associated data) that binds
 it to its place. The AAD is never sent; both sides rebuild it. `izmir/v1` names the protocol and its version.
+Messages, titles and files are encrypted the same way in [both modes](#the-two-modes), with the `izmir/v1` AADs
+below, so devices of both modes read the same stored content. Only the last row has a post-quantum form
+([key delivery](#key-delivery-in-post-quantum-mode)).
 
 | Blob | Key | AAD |
 |---|---|---|
@@ -82,7 +134,22 @@ Shared test vectors for app implementations: `tests/vectors.json` (built by `tes
 ## 4. Pairing
 
 Pairing introduces one app to one Izmir: the app learns Izmir's pairing key and certificate, Izmir learns the
-app's two public keys, and the app receives its `device_id` and the KEKs.
+app's public keys, and the app receives its `device_id` and the KEKs. One QR serves both
+[modes](#the-two-modes): Izmir does not know the phone when it shows the QR.
+
+### Capabilities
+
+A **capability** is the name of an algorithm an app can use: `ml-kem-1024`, `ml-dsa-87`. The app works its list
+out from its system version and its libraries and sends it as `caps` inside the sealed pairing request.
+
+| The app | Mode |
+|---|---|
+| lists both capabilities, and the QR carries the fingerprint | post-quantum |
+| lists none, or sends no list (an older app version) | P-256 |
+| lists both, but sends a P-256 request to an Izmir that has the algorithms | refused: 403 `pq_expected` (its code lost the fingerprint on the way) |
+
+Nobody on the path can remove or change the list to push a capable phone down to P-256: it is inside the
+sealed box, and a post-quantum answer is bound to it through its AAD.
 
 ### The pairing QR
 
@@ -96,8 +163,14 @@ text is pasted into it. The content is `izmir1.` + base64url of these bytes:
 | 9 | `c`: one-time code `XXXX-XXXX` (5 minutes, single use) |
 | 33 | `k`: Izmir's pairing **public** key, in compressed form |
 | 32 | `t`: SHA-256 of Izmir's TLS certificate (DER), which the app pins |
-| 0 or 1 | `f`: flags, present only when not 0. Bit 0: HTTPS proxy route; check the certificate against public CAs and the host of `a` instead of pinning `t`. Bit 1: pairing needs the passphrase. Any other bit: refuse the QR (it comes from a newer Izmir) |
+| 0 or 1 | `f`: flags, present only when not 0. Bit 0: HTTPS proxy route; check the certificate against public CAs and the host of `a` instead of pinning `t`. Bit 1: pairing needs the passphrase. Bit 2: the fingerprint of Izmir's post-quantum keys follows. Any other bit: refuse the QR (it comes from a newer Izmir) |
 | 0 or 16 | salt of the passphrase, present only with bit 1 |
+| 0 or 48 | fingerprint of Izmir's post-quantum keys ([keys](#keys-in-post-quantum-mode)), present only with bit 2 |
+
+Every QR carries all three: the P-256 pairing key itself, the certificate hash and the fingerprint. A capable
+phone uses all three; another phone uses the first two and ignores the third. An app version from before bit 2
+(Purpie 0.0.1) refuses the QR and asks for an update. A Hermes without the algorithms prints the QR without bit
+2 and the fingerprint.
 
 ### Names used in pairing
 
@@ -112,15 +185,16 @@ text is pasted into it. The content is `izmir1.` + base64url of these bytes:
 | `device_id` | Izmir's random id for this app; each paired app has its own |
 | box | one AES-256-GCM sealed blob (`IV \| ciphertext \| tag`, base64url) |
 
-### Steps
+### Steps in P-256 mode
 
 0. **On the Hermes machine**: `hermes izmir pair` creates a one-time code and prints the QR and the text.
 1. **The app** reads the QR (or the pasted text). It creates its agreement key and signing key in its hardware
    key store, and a one-time key pair `e`. It computes `es = ECDH(e, k)` and sends `POST /v1/pair` over HTTPS
    pinned to `t`:
    - `epk`: `e`'s public key (uncompressed, base64url);
-   - `box`: `{code, device_name, agree_key, sign_key}` (the two public keys, uncompressed, base64url), sealed with
-     `HKDF(es‖p, "pair-req")` and AAD `izmir/v1|pair|req|<epk>`.
+   - `box`: `{code, device_name, agree_key, sign_key}` (the two public keys, uncompressed, base64url), sealed
+     with `HKDF(es‖p, "pair-req")` and AAD `izmir/v1|pair|req|<epk>`. An app that knows
+     [capabilities](#capabilities) adds `caps` when its list is not empty.
 2. **Izmir** computes the same `es` from its pairing private key and `epk`, opens the box and redeems the code
    (an unknown, used or expired code is refused). It creates a new `device_id`, stores the two public keys under
    it, creates a one-time key pair `s`, computes `ee = ECDH(s, epk)` and responds:
@@ -133,20 +207,6 @@ text is pasted into it. The content is `izmir1.` + base64url of these bytes:
 Only the holder of the QR can build a request Izmir accepts, and only the Izmir named in the QR can read it.
 `ee` uses two keys that are discarded after pairing, so a later leak of `server_key.pem` does not open recorded
 pairings.
-
-### Passphrase
-
-`hermes izmir setup` or `hermes izmir passphrase` can set a pairing passphrase. Izmir keeps only a random 16-byte
-salt and `p = PBKDF2-HMAC-SHA256(passphrase, salt, 600000 rounds, 32 bytes)`, over the UTF-8 of the passphrase's
-NFKC form without surrounding spaces. The QR carries the salt (flag bit 1); the app asks for the passphrase,
-derives `p` and mixes it into both pairing keys. Changing or removing the passphrase affects only later pairings.
-
-With a passphrase, the two unsigned requests also need a token: `X-Izmir-Token: base64url(HKDF(p, "api-token"))`.
-Without it, `health` and `pair` answer 403 `passphrase_required` before anything is counted, so strangers can't
-use up pairing attempts or codes. A paired app signs `health` instead (no token; the answer is signed too). A
-pairing request with the right token but a box not sealed with `p` gets `bad_passphrase` and counts like a wrong
-code. The token does not reveal the passphrase, and guessing the passphrase from it also needs the salt, which is
-only in the QR.
 
 ```mermaid
 sequenceDiagram
@@ -164,12 +224,90 @@ sequenceDiagram
     Note over A: ee = ECDH(e, s public), open the box<br/>unlock the KEKs in hardware, discard e
 ```
 
+### Steps in post-quantum mode
+
+The P-256 steps stay; these are added. More names: `ps` and `pe` are ML-KEM secrets, `m` is the app's one-time
+ML-KEM key pair, `D(…)` is the base64url SHA-384 of the values (as sent) joined with `|`.
+
+1. **The app** first downloads Izmir's two post-quantum public keys with `GET /v1/pq-keys` (unsigned), hashes
+   them and compares the result with the fingerprint from the QR. If they differ it stops with a message and
+   sends nothing else. The download needs no protection: the keys are public, and a replaced key fails this
+   check.
+2. **The app** also creates its ML-KEM and ML-DSA device keys and the one-time pair `m`, and encapsulates to
+   Izmir's ML-KEM key: secret `ps`, ciphertext `ct`. The request becomes
+   `{epk, box, pq: {ct, epk: m's public key}}`. The box also carries `kem_key` and `dsa_key` (the device's two
+   post-quantum public keys) and `caps` (its [capability list](#capabilities)), and is sealed with `HKDF384(es‖ps‖p, "pair-req")` and AAD
+   `izmir/v2|pair|req|<epk>|D(ct, pq.epk)`.
+3. **Izmir** decapsulates `ct` to get `ps`, opens the box, stores the four public keys and marks the device as
+   post-quantum. It encapsulates to `m`: secret `pe`, ciphertext `ct2`. The response becomes
+   `{epk, box, pq: {ct: ct2}}`, sealed with `HKDF384(es‖ee‖ps‖pe‖p, "pair-resp")` and AAD
+   `izmir/v2|pair|resp|<app epk>|<Izmir epk>|D(ct, pq.epk, ct2, caps joined with ",")`. The KEKs inside are locked to both of the
+   device's agreement keys ([key delivery](#5-key-delivery)).
+4. **The app** decapsulates `ct2` with `m` to get `pe`, opens the box, keeps Izmir's ML-DSA public key for
+   checking responses, and discards `e` and `m`.
+
+Reading the request needs Izmir's pairing key and its ML-KEM key; reading the response also needs the two
+one-time keys. The mode is part of both AADs and of the salt, so a box of one mode does not open in the other.
+Removing the `pq` part or changing the box makes the request unreadable (400 `bad_pairing`), and the app opens
+only an answer made for the capability list it sent.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant A as App
+    participant I as Izmir
+    U->>I: hermes izmir pair
+    Note over I: new one-time code (5 min)
+    I-->>A: QR or text: a, c, k, t, f (bit 2 set), salt, fingerprint of the post-quantum keys
+    A->>I: GET /v1/pq-keys (unsigned)
+    I->>A: {kem: ML-KEM public key, dsa: ML-DSA public key}
+    Note over A: SHA-384(kem ‖ dsa) must equal the fingerprint, else stop
+    Note over A: caps = [ml-kem-1024, ml-dsa-87]<br/>create P-256 agreement and signing keys, ML-KEM and ML-DSA device keys<br/>one-time pairs e (P-256) and m (ML-KEM)<br/>es = ECDH(e, k), (ps, ct) = encapsulate(kem)
+    A->>I: POST /v1/pair {epk: e public, pq: {ct, epk: m public},<br/>box(code, name, agree_key, sign_key, kem_key, dsa_key, caps)}
+    Note over I: es = ECDH(pairing private key, epk), ps = decapsulate(ct)<br/>open the box, check caps, redeem the code, new device_id, store the four public keys<br/>one-time pair s, ee = ECDH(s, epk), (pe, ct2) = encapsulate(m public)
+    I->>A: {epk: s public, pq: {ct: ct2}, box(device_id, current, epk, pq, keys)}<br/>KEKs locked to both agreement keys
+    Note over A: ee = ECDH(e, s public), pe = decapsulate(ct2), open the box<br/>unlock the KEKs, discard e and m
+```
+
+Refusals of `POST /v1/pair` that concern the mode (the code is not used up):
+
+| Answer | When |
+|---|---|
+| 403 `pq_expected` | A P-256 request whose box lists both capabilities, on an Izmir that has the algorithms |
+| 403 `pq_unavailable` | A post-quantum request to an Izmir whose Python lacks the algorithms |
+| 400 `bad_pairing` | A post-quantum request that does not list both capabilities, or any request changed on the path |
+
+### Passphrase
+
+`hermes izmir setup` or `hermes izmir passphrase` can set a pairing passphrase. Izmir keeps only a random 16-byte
+salt and `p = PBKDF2-HMAC-SHA256(passphrase, salt, 600000 rounds, 32 bytes)`, over the UTF-8 of the passphrase's
+NFKC form without surrounding spaces. The QR carries the salt (flag bit 1); the app asks for the passphrase,
+derives `p` and mixes it into both pairing keys, in [either mode](#the-two-modes). Changing or removing the
+passphrase affects only later pairings.
+
+With a passphrase, the two unsigned requests also need a token: `X-Izmir-Token: base64url(HKDF(p, "api-token"))`.
+Without it, `health`, `pq-keys` and `pair` answer 403 `passphrase_required` before anything is counted, so strangers can't
+use up pairing attempts or codes. A paired app signs `health` instead (no token; the answer is signed too). A
+pairing request with the right token but a box not sealed with `p` gets `bad_passphrase` and counts like a wrong
+code. The token does not reveal the passphrase, and guessing the passphrase from it also needs the salt, which is
+only in the QR.
+
 ## 5. Key delivery
 
 KEKs reach an app only locked to its agreement key (ECIES). For each delivery Izmir creates a one-time key pair
 `x`, computes `wrap = HKDF(ECDH(x, agreement public key), "kek")` and seals every KEK with `wrap`. The result is
 `{current, epk: x's public key, keys:[{id, key}]}`; the app computes the same `wrap` inside its hardware key store.
 This happens in the pairing response and in `GET /v1/keys` ([key rotation](#7-key-rotation)).
+
+### Key delivery in post-quantum mode
+
+For a device paired in [post-quantum mode](#the-two-modes), Izmir also encapsulates to the device's ML-KEM key
+(a new ciphertext per delivery) and uses both secrets:
+`wrap = HKDF384(ECDH(x, agreement public key) ‖ ML-KEM secret, "kek")`, with AAD
+`izmir/v2|kek|<kek_id>|<device_id>` for each KEK. The result is
+`{current, epk, pq: {ct: the ML-KEM ciphertext}, keys:[{id, key}]}`. Such a device never receives the P-256
+form.
 
 ## 6. Signed requests and responses
 
@@ -189,6 +327,8 @@ Every response carries `X-Izmir-Signature`: Izmir's pairing key signs
 bound to its request and cannot be forged, changed or replayed. Messages from Hermes reach the app inside these
 signed responses.
 
+The request and response strings above are those of [P-256 mode](#the-two-modes).
+
 Every response to a signed request is signed, refusals included (also 426 for an unsupported protocol). Izmir refuses (401): `unauthorized` (unknown or revoked device), `bad_signature`, `replayed` (a
 nonce seen before) and `bad_time` (clock more than 5 minutes off; the response adds `server_time`, and the app
 corrects its clock and retries once). `health` and `pair` are not signed.
@@ -205,13 +345,45 @@ sequenceDiagram
     Note over A: check the response with k
 ```
 
+### Signatures in post-quantum mode
+
+A device paired in [post-quantum mode](#the-two-modes) signs twice, and so does Izmir when it answers that device:
+
+| | P-256 mode | Post-quantum mode |
+|---|---|---|
+| Request string | `izmir/v1\|req\|<METHOD>\|<path?query>\|<time>\|<nonce>\|<body hash>` | `izmir/v2\|req\|…` with the same fields |
+| Response string | `izmir/v1\|resp\|<request nonce>\|<HTTP status>\|<body hash>` | `izmir/v2\|resp\|…` with the same fields |
+| Body hash | base64url SHA-256 | base64url SHA-384 |
+| `X-Izmir-Signature` | ECDSA P-256 | ECDSA P-256, over the `izmir/v2` string |
+| `X-Izmir-Signature-PQ` | absent | ML-DSA-87 (no context string), base64url, over the same string |
+
+- Izmir checks both request signatures. A missing `X-Izmir-Signature-PQ` gets 401 `pq_signature_required`, a
+  wrong one `bad_signature`.
+- The app checks both response signatures, the ML-DSA one with the key it verified against the QR fingerprint,
+  and accepts no response with only one.
+- Izmir chooses by the device's stored mode, never by what a request carries. When it does not know the device
+  (`unauthorized`), it signs the refusal in the mode the request used.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as App
+    participant I as Izmir
+    Note over A: time, new nonce, izmir/v2 string with a SHA-384 body hash<br/>two signatures: ECDSA and ML-DSA-87
+    A->>I: request + X-Izmir-Device, -Time, -Nonce, -Signature, -Signature-PQ
+    Note over I: check both signatures with the stored public keys<br/>time ±5 min, nonce not seen, device not revoked
+    I->>A: response + X-Izmir-Signature (pairing key) + X-Izmir-Signature-PQ (ML-DSA key)
+    Note over A: check both
+```
+
 ## 7. Key rotation
 
 - A rotation creates a new KEK; new messages and titles use it. Older KEKs stay, so history remains readable.
 - It happens with `hermes izmir rotate-keys`, and automatically whenever a device is revoked (so the revoked
   device cannot read anything new).
 - An app learns about it when an envelope names a KEK id it does not have. It then calls `GET /v1/keys` and
-  receives every KEK, locked to its agreement key ([key delivery](#5-key-delivery)).
+  receives every KEK, locked to its agreement key, or in post-quantum mode to both of its agreement keys
+  ([key delivery](#5-key-delivery)).
 
 ```mermaid
 sequenceDiagram
@@ -227,10 +399,15 @@ sequenceDiagram
     Note over A: wrap from ECDH in hardware<br/>KEK → DEK → message
 ```
 
+The diagram shows P-256 mode. In post-quantum mode the request and the response carry both signatures, step 4
+also encapsulates to the device's ML-KEM key, and step 5 adds `pq: {ct}`.
+
 ## 8. Devices
 
 - Any number of apps can be paired with one Izmir. Each pairs with its own QR and gets its own `device_id`,
-  agreement key and signing key.
+  agreement key and signing key (in post-quantum mode also its ML-KEM and ML-DSA keys).
+- Devices of [both modes](#the-two-modes) can be paired with one Izmir at once and read the same conversations.
+  `hermes izmir devices` shows each device's mode.
 - All paired apps receive the same KEKs, so each can read every conversation; a newly paired app can fetch any
   of the history ([starting on a new device](api.md#4-sync)).
 - One pairing covers every profile Izmir serves.

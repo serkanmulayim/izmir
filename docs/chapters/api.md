@@ -30,11 +30,13 @@
 "Signed" requests carry the signature headers and get a signed response
 ([signed requests](encryption-and-pairing-protocol.md#6-signed-requests-and-responses)). When Izmir has a pairing
 passphrase, the unsigned ones also need `X-Izmir-Token` ([passphrase](encryption-and-pairing-protocol.md#passphrase));
-a paired app signs `health` instead.
+a paired app signs `health` instead. The table shows [P-256 mode](encryption-and-pairing-protocol.md#the-two-modes);
+what post-quantum mode adds is listed under it.
 
 | Request | Signed | Body / query | Response |
 |---|---|---|---|
-| `GET /v1/health` | no | – | `{server:"izmir", version, protocol:{min, max, deprecated}}` |
+| `GET /v1/health` | no | – | `{server:"izmir", version, protocol:{min, max, deprecated}, post_quantum}`: `post_quantum` true when this Izmir pairs capable phones in [post-quantum mode](encryption-and-pairing-protocol.md#the-two-modes) (false: its Python lacks the algorithms) |
+| `GET /v1/pq-keys` | no | – | `{kem, dsa}`: Izmir's ML-KEM-1024 and ML-DSA-87 public keys, base64url; the app checks them against the fingerprint in the QR ([pairing](encryption-and-pairing-protocol.md#steps-in-post-quantum-mode)). `404 pq_unavailable` when this Izmir's Python lacks the algorithms |
 | `POST /v1/pair` | no | `{epk, box}` ([pairing](encryption-and-pairing-protocol.md#4-pairing)) | `{epk, box}` |
 | `GET /v1/keys` | yes | – | `{current, epk, keys:[{id, key}]}` ([key delivery](encryption-and-pairing-protocol.md#5-key-delivery)) |
 | `GET /v1/profiles` | yes | – | `{profiles:[{id, name, voice}]}`: `voice` true when the app may offer voice messages ([setup](setup.md#5-voice-messages)) |
@@ -52,6 +54,18 @@ a paired app signs `health` instead.
 | `POST /v1/p/{p}/cards/{message_id}/answer` | yes | `{value}` | `{message}` (the card, now closed) |
 
 `POST …/messages` is idempotent on `id`.
+
+**Post-quantum mode** (a device paired that way; every other field is as above):
+
+| Where | Added |
+|---|---|
+| `POST /v1/pair` request | `pq: {ct, epk}`; the box also holds `kem_key`, `dsa_key` and `caps` |
+| `POST /v1/pair` response | `pq: {ct}`; the box's key delivery holds `pq: {ct}` |
+| `GET /v1/keys` response | `pq: {ct}` ([key delivery](encryption-and-pairing-protocol.md#key-delivery-in-post-quantum-mode)) |
+| Every signed request and its response | the header `X-Izmir-Signature-PQ` ([signatures](encryption-and-pairing-protocol.md#signatures-in-post-quantum-mode)) |
+
+The pairing box can list what the app supports, `caps: ["ml-kem-1024", "ml-dsa-87"]`
+([capabilities](encryption-and-pairing-protocol.md#capabilities)); no list means P-256 mode.
 
 **Pages.** The two lists are paged by position, not by number: `before` is the last id of the previous page (for
 messages, the oldest message the app has), `limit` defaults to 50, and `more: true` means older items exist.
@@ -152,7 +166,8 @@ HTTPS proxy that limits request time ([proxy route](setup.md#2-setup); Cloudflar
 ## 6. Errors and limits
 
 Errors: HTTP status plus `{"error": {"code", "message"}}`. Codes: `unauthorized` / `bad_signature` / `bad_time` /
-`replayed` (401), `bad_code` / `bad_passphrase` / `passphrase_required` / `not_allowed` (403), `unknown_profile` / `not_found` (404), `card_closed` /
+`replayed` / `pq_signature_required` (401), `pq_expected` / `pq_unavailable` (403, pairing in the wrong
+[mode](encryption-and-pairing-protocol.md#steps-in-post-quantum-mode)), `bad_code` / `bad_passphrase` / `passphrase_required` / `not_allowed` (403), `unknown_profile` / `not_found` (404), `card_closed` /
 `exists` / `last_profile` (409), `deleted` (410), `too_big` (413), `app_outdated` / `server_outdated` / `bad_protocol` (426),
 `rate_limited` (429); 400: `bad_pairing`, `bad_enc`, `bad_type`, `bad_value`, `bad_id`, `bad_text`, `bad_title`, `bad_name`,
 `bad_file`, `bad_query`, `bad_request`, `empty`.

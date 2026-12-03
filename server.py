@@ -37,6 +37,7 @@ DEVICE_HEADER = "X-Izmir-Device"  # signed calls: the device id from pairing
 TIME_HEADER = "X-Izmir-Time"  # signed calls: Unix time in seconds when the app sent it
 NONCE_HEADER = "X-Izmir-Nonce"  # signed calls: a random value used once
 SIGNATURE_HEADER = "X-Izmir-Signature"  # ECDSA signature of a request (by the app) or of an answer (by Izmir)
+PQ_SIGNATURE_HEADER = "X-Izmir-Signature-PQ"  # post-quantum devices: the ML-DSA-87 signature next to the ECDSA one
 TOKEN_HEADER = "X-Izmir-Token"  # unsigned calls, when Izmir has a passphrase: the token derived from it
 UNSIGNED_PATHS = tuple(r.path for r in ROUTES if not r.signed)  # the only requests without signing
 HUB_VERSION = 1  # interface between the shared hub and each profile's plugin copy
@@ -334,6 +335,12 @@ class Hub:
                          "check again after a fix.", self.tls_problem)
         else:
             logger.info("[Izmir] HTTPS self-check passed on port %s", self.port)
+        if crypto.pq_available():
+            logger.info("[Izmir] Post-quantum pairing is on for phones that support it")
+        else:  # works as before post-quantum existed: P-256 for every phone
+            logger.warning("[Izmir] Post-quantum pairing is not available, every phone pairs with P-256: this "
+                           "Hermes's Python cannot do ML-KEM and ML-DSA (its `cryptography` needs OpenSSL 3.5 or "
+                           "newer)")
 
     @property
     def port(self) -> int:
@@ -382,6 +389,7 @@ class Hub:
                 return _headers(_error(403, "passphrase_required", "This Izmir asks for its pairing passphrase."))
             return _headers(await _run(handler, request))
         nonce = request.headers.get(NONCE_HEADER, "")
+        device = None
         if problem:
             response = _error(426, *problem)
         else:
@@ -392,8 +400,15 @@ class Hub:
             response = refusal or await _run(handler, request)
         # Every response to a signed path is signed with Izmir's pairing key (its public half is in the QR).
         body = response.body if isinstance(response.body, bytes) else b""
-        response.headers[SIGNATURE_HEADER] = crypto.ecdsa_sign(
-            self.devices.keyring.static, crypto.response_string(nonce, response.status, body))
+        keyring = self.devices.keyring
+        # A post-quantum device gets both signatures over the izmir/v2 string. When the device is not known (a
+        # refusal before or without a lookup), the request's own post-quantum header says which form it checks.
+        if device["pq"] if device else PQ_SIGNATURE_HEADER in request.headers and crypto.pq_available():
+            text = crypto.pq_response_string(nonce, response.status, body)
+            response.headers[PQ_SIGNATURE_HEADER] = crypto.mldsa_sign(keyring.pq_dsa, text)
+        else:
+            text = crypto.response_string(nonce, response.status, body)
+        response.headers[SIGNATURE_HEADER] = crypto.ecdsa_sign(keyring.static, text)
         return _headers(response)
 
     async def _check(self, request: web.Request, nonce: str) -> tuple[Optional[dict[str, Any]], Optional[web.Response]]:
@@ -418,8 +433,18 @@ class Hub:
                 return device, too_big
             chunks.append(chunk)
         body = request[BODY_KEY] = b"".join(chunks)
-        text = crypto.request_string(request.method, request.raw_path, timestamp, nonce, body)
-        if not crypto.ecdsa_ok(device["sign_public"], text, signature):
+        if device["pq"]:
+            # No downgrade: a post-quantum device is accepted only with both signatures over the izmir/v2 string.
+            text = crypto.pq_request_string(request.method, request.raw_path, timestamp, nonce, body)
+            pq_signature = h.get(PQ_SIGNATURE_HEADER, "")
+            if not pq_signature:
+                return device, _error(401, "pq_signature_required", "This device paired in post-quantum mode: "
+                                      "every call needs its ML-DSA signature too.")
+            if not (crypto.ecdsa_ok(device["sign_public"], text, signature)
+                    and crypto.mldsa_ok(device["dsa_public"], text, pq_signature)):
+                return device, _error(401, "bad_signature", "The request signatures do not match.")
+        elif not crypto.ecdsa_ok(device["sign_public"], crypto.request_string(
+                request.method, request.raw_path, timestamp, nonce, body), signature):
             return device, _error(401, "bad_signature", "The request signature does not match.")
         if device["revoked"]:
             return device, _error(401, "unauthorized", "This device was revoked; pair it again.")
@@ -448,7 +473,16 @@ class Hub:
     async def health(self, request: web.Request) -> web.Response:
         """Liveness, Izmir's version and the protocols it serves (no auth, reveals nothing private)."""
         return web.json_response({"server": "izmir", "version": IZMIR_VERSION, "protocol": {
-            "min": PROTOCOL_MIN, "max": PROTOCOL_VERSION, "deprecated": list(PROTOCOL_DEPRECATED)}})
+            "min": PROTOCOL_MIN, "max": PROTOCOL_VERSION, "deprecated": list(PROTOCOL_DEPRECATED)},
+            "post_quantum": crypto.pq_available()})
+
+    async def pq_keys(self, request: web.Request) -> web.Response:
+        """Izmir's two post-quantum public keys. Unsigned on purpose: the app hashes them and compares with the
+        fingerprint from the QR before it uses them, so a replaced key is refused by the app."""
+        if not crypto.pq_available():
+            return _error(404, "pq_unavailable", "This Izmir cannot use post-quantum algorithms.")
+        kem, dsa = self.devices.keyring.pq_public
+        return web.json_response({"kem": crypto.b64e(kem), "dsa": crypto.b64e(dsa)})
 
     async def pair(self, request: web.Request) -> web.Response:
         """Pairing handshake: {epk, box} → {epk, box} (docs/chapters/encryption-and-pairing-protocol.md#4-pairing).
@@ -457,6 +491,12 @@ class Hub:
         from the QR, so only this server can read it. The answer box (device id, current KEK id, every KEK
         wrapped to the device's key-agreement key) is sealed with both ECDH secrets. With a pairing passphrase, its
         key is mixed into both box keys, so a request made without it cannot be read.
+
+        Post-quantum mode (the request has ``pq``): the app also seals a secret to Izmir's ML-KEM key and sends a
+        one-time ML-KEM key, Izmir seals a secret to that, and all four secrets go into the keys; the box also
+        carries the device's ML-KEM and ML-DSA public keys and its capability list (``caps``), which is bound into
+        the answer. A request without ``pq`` pairs with P-256, unless its box lists the post-quantum capabilities
+        while this Izmir has them: such a phone was pushed down, and is refused.
         """
         now = time.monotonic()
         while self._pair_attempts and now - self._pair_attempts[0] > PAIR_LIMIT[1]:
@@ -469,14 +509,37 @@ class Hub:
         app_epk = str(body.get("epk") or "")
         passphrase = load_passphrase()
         psk = passphrase[1] if passphrase else b""  # mixed into both pairing keys; never sent
+        available = crypto.pq_available()
+        pq = body.get("pq") if isinstance(body.get("pq"), dict) else None  # present = a post-quantum request
+        if pq is not None and not available:
+            return _error(403, "pq_unavailable", "This Izmir cannot use post-quantum algorithms. Run `hermes izmir "
+                                                 "pair` and scan the new code.")
+        kem_ct, kem_epk = (str(pq.get("ct") or ""), str(pq.get("epk") or "")) if pq else ("", "")
+        ps = b""  # post-quantum mode: the secret the app sealed to Izmir's ML-KEM key
+        kem_public = dsa_public = None  # post-quantum mode: the device's ML-KEM-1024 and ML-DSA-87 public keys
         try:
             app_public = crypto.load_public(crypto.b64d(app_epk))
             es = crypto.ecdh(keyring.static, app_public)
-            req = json.loads(crypto.unseal(crypto.pair_req_key(es, psk), crypto.b64d(str(body.get("box") or "")),
-                                           crypto.pair_req_aad(app_epk)))
+            if pq:
+                ps = crypto.mlkem_decapsulate(keyring.pq_kem, crypto.b64d(kem_ct))
+                req_key, req_aad = crypto.pq_pair_req_key(es, ps, psk), crypto.pq_pair_req_aad(app_epk, kem_ct, kem_epk)
+            else:
+                req_key, req_aad = crypto.pair_req_key(es, psk), crypto.pair_req_aad(app_epk)
+            req = json.loads(crypto.unseal(req_key, crypto.b64d(str(body.get("box") or "")), req_aad))
             code, device_name = str(req["code"]), str(req.get("device_name") or "device")
             agree_public, sign_public = crypto.b64d(str(req["agree_key"])), crypto.b64d(str(req["sign_key"]))
             crypto.load_public(agree_public), crypto.load_public(sign_public)  # valid P-256 points
+            caps = req.get("caps") if isinstance(req.get("caps"), list) else []  # what the app says it supports
+            caps = [str(c) for c in caps][:16]
+            capable = all(c in caps for c in crypto.PQ_CAPS)
+            if pq:
+                if not capable:
+                    raise ValueError("a post-quantum request lists both capabilities")
+                kem_public, dsa_public = crypto.b64d(str(req["kem_key"])), crypto.b64d(str(req["dsa_key"]))
+                if len(dsa_public) != crypto.MLDSA_PUBLIC_BYTES:
+                    raise ValueError("bad ML-DSA public key")
+                pe, server_kem_ct = crypto.mlkem_encapsulate(crypto.b64d(kem_epk))  # to the app's one-time key
+                crypto.mlkem_encapsulate(kem_public)  # checks that the device's long-term ML-KEM key is well formed
         except (crypto.CryptoError, ValueError, KeyError, TypeError):
             if passphrase:  # most likely a wrong passphrase: counted like a wrong code
                 self.devices.count_failed_guess()
@@ -484,29 +547,46 @@ class Hub:
                                                      "`hermes izmir pair` for a new code.")
             return _error(400, "bad_pairing", "Could not read the pairing request. Run `hermes izmir pair` and "
                                               "scan the new code.")
+        if available and not pq and capable:
+            # No downgrade: a phone that lists the post-quantum capabilities pairs in post-quantum mode here. A
+            # P-256 request from it means its code lost the key fingerprint on the way. The code is not used up.
+            return _error(403, "pq_expected", "This phone supports post-quantum pairing, but the pairing code it "
+                                              "used had no post-quantum part. Run `hermes izmir pair` and scan "
+                                              "the new code.")
         device_id = self.devices.redeem_pair_code(code, device_name)
         if device_id is None:
             self.devices.count_failed_guess()
             return _error(403, "bad_code", "Unknown or expired code. Run `hermes izmir pair` for a new one.")
-        self.devices.set_device_keys(device_id, agree_public, sign_public)
+        self.devices.set_device_keys(device_id, agree_public, sign_public, kem_public, dsa_public, ",".join(caps))
         server_eph = ec.generate_private_key(ec.SECP256R1())
         server_epk = crypto.b64e(crypto.public_bytes(server_eph))
-        resp_key = crypto.pair_resp_key(es, crypto.ecdh(server_eph, app_public), psk)
-        payload = {"device_id": device_id, **self._wrapped_keys(device_id, agree_public)}
-        box = crypto.seal(resp_key, json.dumps(payload).encode(), crypto.pair_resp_aad(app_epk, server_epk))
-        logger.info("izmir: paired device %s (%s)", device_id[:8], device_name[:40])
-        return web.json_response({"epk": server_epk, "box": crypto.b64e(box)})
+        ee = crypto.ecdh(server_eph, app_public)
+        answer: dict[str, Any] = {"epk": server_epk}
+        if pq:
+            answer["pq"] = {"ct": crypto.b64e(server_kem_ct)}
+            resp_key = crypto.pq_pair_resp_key(es, ee, ps, pe, psk)
+            resp_aad = crypto.pq_pair_resp_aad(app_epk, server_epk, kem_ct, kem_epk, answer["pq"]["ct"], caps)
+        else:
+            resp_key, resp_aad = crypto.pair_resp_key(es, ee, psk), crypto.pair_resp_aad(app_epk, server_epk)
+        payload = {"device_id": device_id, **self._wrapped_keys(device_id, agree_public, kem_public)}
+        answer["box"] = crypto.b64e(crypto.seal(resp_key, json.dumps(payload).encode(), resp_aad))
+        logger.info("izmir: paired device %s (%s, %s)", device_id[:8], device_name[:40],
+                    "post-quantum" if pq else "P-256")
+        return web.json_response(answer)
 
-    def _wrapped_keys(self, device_id: str, agree_public: bytes) -> dict[str, Any]:
-        """{current, epk, keys: [{id, key}]}: every KEK, locked to one device's key-agreement key."""
+    def _wrapped_keys(self, device_id: str, agree_public: bytes, kem_public: Optional[bytes] = None) -> dict[str, Any]:
+        """{current, epk, keys: [{id, key}]}: every KEK, locked to one device's key-agreement key; for a
+        post-quantum device (``kem_public``) also {pq: {ct}}, locked to both of its key-agreement keys."""
         keyring = self.devices.keyring
-        wrapped = crypto.wrap_keks_for(agree_public, device_id, [(i, keyring.get(i)) for i in keyring.ids()])
+        keks = [(i, keyring.get(i)) for i in keyring.ids()]
+        wrapped = (crypto.pq_wrap_keks_for(agree_public, kem_public, device_id, keks) if kem_public
+                   else crypto.wrap_keks_for(agree_public, device_id, keks))
         return {"current": keyring.current()[0], **wrapped}
 
     async def keys(self, request: web.Request) -> web.Response:
         """All KEKs for this device (after a rotation, or for a message with an unknown key id)."""
         device = request[DEVICE_KEY]
-        return web.json_response(self._wrapped_keys(device["id"], device["agree_public"]))
+        return web.json_response(self._wrapped_keys(device["id"], device["agree_public"], device["kem_public"]))
 
     async def list_profiles(self, request: web.Request) -> web.Response:
         """Profiles currently served (Izmir enabled and the gateway running them)."""

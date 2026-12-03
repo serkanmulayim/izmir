@@ -4,7 +4,8 @@ Every symmetric step is AES-256-GCM with a 12-byte random IV and a 16-byte tag; 
 ``IV | ciphertext | tag``. AAD strings bind each blob to its place (see docs/chapters/encryption-and-pairing-protocol.md#3-encryption) and
 are rebuilt by both sides, never sent. Pairing: P-256 ECDH (the app's ephemeral key with the server's static key
 from the QR, then with a server ephemeral key) and HKDF-SHA256; an optional passphrase (PBKDF2) is mixed into both
-pairing keys, so a QR alone cannot pair.
+pairing keys, so a QR alone cannot pair. Post-quantum mode (optional, per device) adds ML-KEM-1024 to every key
+agreement and ML-DSA-87 to every signature, derives with HKDF-SHA384, and names its strings ``izmir/v2``.
 """
 
 import asyncio
@@ -40,7 +41,14 @@ PAIR_PREFIX = "izmir1."  # pairing text (and QR content) prefix
 TLS_NAME = "izmir"  # the name in Izmir's self-signed certificate (proxies verify it as the origin's name)
 QR_TLS_PROXY = 0x01  # pairing flag: HTTPS ends at a proxy; the app checks the certificate against public CAs
 QR_PASSPHRASE = 0x02  # pairing flag: pairing needs the passphrase; a 16-byte salt follows the flags byte
-QR_KNOWN_FLAGS = QR_TLS_PROXY | QR_PASSPHRASE  # every flag this protocol defines; a QR with any other bit is refused
+QR_POST_QUANTUM = 0x04  # pairing flag: Izmir offers post-quantum pairing; a 48-byte key fingerprint ends the text
+QR_KNOWN_FLAGS = QR_TLS_PROXY | QR_PASSPHRASE | QR_POST_QUANTUM  # every flag defined; any other bit is refused
+PQ_V = "izmir/v2"  # post-quantum mode: prefix of its AAD and signed strings and its HKDF salt (binds the mode)
+PQ_FINGERPRINT_BYTES = 48  # SHA-384 of Izmir's ML-KEM public key followed by its ML-DSA public key
+MLKEM_PUBLIC_BYTES = 1568  # ML-KEM-1024 public key
+MLKEM_CIPHERTEXT_BYTES = 1568  # ML-KEM-1024 ciphertext
+MLDSA_PUBLIC_BYTES = 2592  # ML-DSA-87 public key
+PQ_CAPS = ("ml-kem-1024", "ml-dsa-87")  # capabilities an app lists to pair in post-quantum mode (it needs both)
 SALT_BYTES = 16  # passphrase salt
 PASSPHRASE_ITERATIONS = 600_000  # PBKDF2-HMAC-SHA256 rounds (slows down guessing)
 PASSPHRASE_MIN = 8  # shortest passphrase accepted
@@ -326,26 +334,33 @@ def ecdsa_ok(public: bytes, text: str, signature: str) -> bool:
 
 
 def pairing_text(app_address: str, code: str, server_public: bytes, tls_fingerprint: bytes, flags: int = 0,
-                 salt: Optional[bytes] = None) -> str:
+                 salt: Optional[bytes] = None, pq_fingerprint: Optional[bytes] = None) -> str:
     """The text a QR carries, kept short so the QR stays small: ``izmir1.`` + base64url of the bytes
     [address length][address, UTF-8][code, 9 ASCII bytes "XXXX-XXXX"][server public key, compressed, 33 bytes]
     [SHA-256 of the TLS certificate, 32 bytes][flags, 1 byte, only when not 0][passphrase salt, 16 bytes, only with
-    [QR_PASSPHRASE]]. Without flags the app trusts only that certificate; with [QR_TLS_PROXY] it checks the
-    certificate against public CAs for the address's host. ``salt`` (a passphrase is set) adds [QR_PASSPHRASE]."""
+    [QR_PASSPHRASE]][post-quantum key fingerprint, 48 bytes, only with [QR_POST_QUANTUM]]. Without flags the app
+    trusts only that certificate; with [QR_TLS_PROXY] it checks the certificate against public CAs for the
+    address's host. ``salt`` (a passphrase is set) adds [QR_PASSPHRASE]; ``pq_fingerprint`` (this Izmir has the
+    post-quantum algorithms, see [pq_fingerprint]) adds [QR_POST_QUANTUM]."""
     address = app_address.encode()
     if salt is not None:
         flags |= QR_PASSPHRASE
+    if pq_fingerprint is not None:
+        flags |= QR_POST_QUANTUM
     if (len(address) > 255 or len(code) != 9 or flags & ~QR_KNOWN_FLAGS
-            or bool(flags & QR_PASSPHRASE) != (salt is not None and len(salt) == SALT_BYTES)):
-        raise ValueError("address too long, bad code, unknown flag or bad salt")
+            or bool(flags & QR_PASSPHRASE) != (salt is not None and len(salt) == SALT_BYTES)
+            or bool(flags & QR_POST_QUANTUM) != (pq_fingerprint is not None
+                                                 and len(pq_fingerprint) == PQ_FINGERPRINT_BYTES)):
+        raise ValueError("address too long, bad code, unknown flag, bad salt or bad fingerprint")
     key = load_public(server_public).public_bytes(serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint)
-    tail = bytes([flags]) + (salt or b"") if flags else b""
+    tail = bytes([flags]) + (salt or b"") + (pq_fingerprint or b"") if flags else b""
     return PAIR_PREFIX + b64e(bytes([len(address)]) + address + code.encode() + key + tls_fingerprint + tail)
 
 
 def parse_pairing(text: str) -> dict[str, Any]:
     """The parts of a pairing text: {a: address, c: code, k: server key (uncompressed), t: certificate SHA-256,
-    f: flags (0 when absent), s: passphrase salt (None without [QR_PASSPHRASE])}."""
+    f: flags (0 when absent), s: passphrase salt (None without [QR_PASSPHRASE]), q: post-quantum key fingerprint
+    (None without [QR_POST_QUANTUM])}."""
     if not text.startswith(PAIR_PREFIX):
         raise CryptoError("not a pairing text")
     raw = b64d(text[len(PAIR_PREFIX):])
@@ -354,15 +369,163 @@ def parse_pairing(text: str) -> dict[str, Any]:
     flags = raw[base] if len(raw) > base else 0
     if flags & ~QR_KNOWN_FLAGS:
         raise CryptoError("pairing text from a newer Izmir; update the app")
-    expected = base + (1 + (SALT_BYTES if flags & QR_PASSPHRASE else 0) if flags else 0)
+    salt_end = base + 1 + (SALT_BYTES if flags & QR_PASSPHRASE else 0)
+    expected = (salt_end + (PQ_FINGERPRINT_BYTES if flags & QR_POST_QUANTUM else 0)) if flags else base
     if len(raw) != expected:
         raise CryptoError("damaged pairing text")
     key = load_public(raw[1 + n + 9:1 + n + 42]).public_bytes(serialization.Encoding.X962,
                                                                serialization.PublicFormat.UncompressedPoint)
     return {"a": raw[1:1 + n].decode(), "c": raw[1 + n:1 + n + 9].decode(), "k": key, "t": raw[base - 32:base],
-            "f": flags, "s": raw[base + 1:] if flags & QR_PASSPHRASE else None}
+            "f": flags, "s": raw[base + 1:salt_end] if flags & QR_PASSPHRASE else None,
+            "q": raw[salt_end:] if flags & QR_POST_QUANTUM else None}
 
 
+# -- post-quantum mode: ML-KEM-1024 and ML-DSA-87 next to P-256 (hybrid), HKDF-SHA384, strings under izmir/v2 -----
+
+def pq_available() -> bool:
+    """True when this Python's ``cryptography`` has ML-KEM-1024 and ML-DSA-87 (it needs OpenSSL 3.5 or newer)."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa, mlkem
+        mlkem.MLKEM1024PrivateKey.from_seed_bytes(bytes(64))
+        mldsa.MLDSA87PrivateKey.from_seed_bytes(bytes(32))
+        return True
+    except Exception:
+        return False
+
+
+def mlkem_private(seed: bytes) -> Any:
+    """An ML-KEM-1024 private key from its 64-byte seed."""
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+    return mlkem.MLKEM1024PrivateKey.from_seed_bytes(seed)
+
+
+def mlkem_public(private: Any) -> bytes:
+    """The raw public key (1568 bytes) of an ML-KEM-1024 private key."""
+    return private.public_key().public_bytes_raw()
+
+
+def mlkem_encapsulate(public: bytes) -> tuple[bytes, bytes]:
+    """A new shared secret for the holder of an ML-KEM-1024 public key: (secret, 32 bytes; ciphertext, 1568 bytes)."""
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+    if len(public) != MLKEM_PUBLIC_BYTES:
+        raise CryptoError("bad ML-KEM public key")
+    try:
+        return mlkem.MLKEM1024PublicKey.from_public_bytes(public).encapsulate()
+    except Exception as exc:
+        raise CryptoError("bad ML-KEM public key") from exc
+
+
+def mlkem_decapsulate(private: Any, ciphertext: bytes) -> bytes:
+    """The shared secret inside an ML-KEM-1024 ciphertext."""
+    if len(ciphertext) != MLKEM_CIPHERTEXT_BYTES:
+        raise CryptoError("bad ML-KEM ciphertext")
+    try:
+        return private.decapsulate(ciphertext)
+    except Exception as exc:
+        raise CryptoError("bad ML-KEM ciphertext") from exc
+
+
+def mldsa_private(seed: bytes) -> Any:
+    """An ML-DSA-87 private key from its 32-byte seed."""
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+    return mldsa.MLDSA87PrivateKey.from_seed_bytes(seed)
+
+
+def mldsa_public(private: Any) -> bytes:
+    """The raw public key (2592 bytes) of an ML-DSA-87 private key."""
+    return private.public_key().public_bytes_raw()
+
+
+def mldsa_sign(private: Any, text: str) -> str:
+    """base64url ML-DSA-87 signature of ``text`` (no context string)."""
+    return b64e(private.sign(text.encode()))
+
+
+def mldsa_ok(public: bytes, text: str, signature: str) -> bool:
+    """True when ``signature`` is a valid ML-DSA-87 signature of ``text`` (no context string) for ``public``."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+        mldsa.MLDSA87PublicKey.from_public_bytes(public).verify(b64d(signature), text.encode())
+        return True
+    except Exception:
+        return False
+
+
+def pq_fingerprint(kem_public: bytes, dsa_public: bytes) -> bytes:
+    """What the QR carries of Izmir's post-quantum keys: SHA-384 over the ML-KEM key followed by the ML-DSA key."""
+    return hashlib.sha384(kem_public + dsa_public).digest()
+
+
+def pq_hkdf(ikm: bytes, info: str) -> bytes:
+    """HKDF-SHA384 (salt "izmir/v2") → 32 bytes: every key derived in post-quantum mode."""
+    return HKDF(algorithm=hashes.SHA384(), length=KEY_BYTES, salt=PQ_V.encode(), info=info.encode()).derive(ikm)
+
+
+def pq_digest(*parts: str) -> str:
+    """base64url SHA-384 of the parts joined with "|": puts long values (ML-KEM keys and ciphertexts) into an AAD."""
+    return b64e(hashlib.sha384("|".join(parts).encode()).digest())
+
+
+def pq_pair_req_aad(app_epk: str, kem_ct: str, kem_epk: str) -> str:
+    """AAD of the app's post-quantum pairing request: its one-time P-256 key, and a digest of the ML-KEM ciphertext
+    for Izmir and of the app's one-time ML-KEM key (all base64url, as sent)."""
+    return f"{PQ_V}|pair|req|{app_epk}|{pq_digest(kem_ct, kem_epk)}"
+
+
+def pq_pair_resp_aad(app_epk: str, server_epk: str, kem_ct: str, kem_epk: str, server_kem_ct: str,
+                     caps: list[str]) -> str:
+    """AAD of Izmir's post-quantum pairing answer: both one-time P-256 keys and a digest of all ML-KEM values and
+    of the capability list as Izmir read it from the request (joined with ","), so the app only opens an answer
+    made for the capabilities it sent."""
+    return f"{PQ_V}|pair|resp|{app_epk}|{server_epk}|{pq_digest(kem_ct, kem_epk, server_kem_ct, ','.join(caps))}"
+
+
+def pq_pair_req_key(es: bytes, ps: bytes, psk: bytes = b"") -> bytes:
+    """Key of the app's post-quantum pairing request: the P-256 secret ``es``, the ML-KEM secret ``ps`` (sealed to
+    Izmir's ML-KEM key) and the passphrase key, if any. Reading it needs both of Izmir's private keys."""
+    return pq_hkdf(es + ps + psk, "pair-req")
+
+
+def pq_pair_resp_key(es: bytes, ee: bytes, ps: bytes, pe: bytes, psk: bytes = b"") -> bytes:
+    """Key of Izmir's post-quantum pairing answer: both P-256 secrets, both ML-KEM secrets (``pe``: sealed to the
+    app's one-time ML-KEM key) and the passphrase key, if any."""
+    return pq_hkdf(es + ee + ps + pe + psk, "pair-resp")
+
+
+def pq_device_kek_aad(kek_id: str, device_id: str) -> str:
+    """AAD of a KEK sent to one post-quantum device."""
+    return f"{PQ_V}|kek|{kek_id}|{device_id}"
+
+
+def pq_kek_wrap_key(shared: bytes, kem_secret: bytes) -> bytes:
+    """AES key that wraps KEKs for a post-quantum device: the P-256 secret and the ML-KEM secret together."""
+    return pq_hkdf(shared + kem_secret, "kek")
+
+
+def pq_wrap_keks_for(agree_public: bytes, kem_public: bytes, device_id: str,
+                     keks: list[tuple[str, bytes]]) -> dict[str, Any]:
+    """KEKs locked to a post-quantum device's two key-agreement keys: {epk, pq: {ct}, keys: [{id, key}]}, a new
+    one-time P-256 key and a new ML-KEM ciphertext per call."""
+    eph = ec.generate_private_key(ec.SECP256R1())
+    secret, ciphertext = mlkem_encapsulate(kem_public)
+    wrap = pq_kek_wrap_key(ecdh(eph, load_public(agree_public)), secret)
+    return {"epk": b64e(public_bytes(eph)), "pq": {"ct": b64e(ciphertext)},
+            "keys": [{"id": i, "key": b64e(seal(wrap, k, pq_device_kek_aad(i, device_id)))} for i, k in keks]}
+
+
+def pq_body_hash(body: bytes) -> str:
+    """base64url SHA-384 of a request or response body (post-quantum mode)."""
+    return b64e(hashlib.sha384(body).digest())
+
+
+def pq_request_string(method: str, path: str, timestamp: str, nonce: str, body: bytes) -> str:
+    """What both request signatures of a post-quantum device cover (ECDSA and ML-DSA sign the same string)."""
+    return f"{PQ_V}|req|{method.upper()}|{path}|{timestamp}|{nonce}|{pq_body_hash(body)}"
+
+
+def pq_response_string(nonce: str, status: int, body: bytes) -> str:
+    """What both of Izmir's answer signatures cover for a post-quantum device."""
+    return f"{PQ_V}|resp|{nonce}|{status}|{pq_body_hash(body)}"
 
 
 # -- the server's keys ----------------------------------------------------------------------------
@@ -390,6 +553,7 @@ class Keyring:
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
         self.static = serialization.load_pem_private_key(pem, None)  # pairing key; its public half is in the QR
         self._cache: dict[str, bytes] = {}  # kek id → key, unwrapped
+        self._pq: Optional[tuple[Any, Any]] = None  # (ML-KEM-1024, ML-DSA-87) private keys, loaded on first use
         if self.current() is None:
             self.rotate()
 
@@ -449,6 +613,34 @@ class Keyring:
     def public(self) -> bytes:
         """The static pairing key's public point."""
         return public_bytes(self.static)
+
+    def _pq_keys(self) -> tuple[Any, Any]:
+        """Izmir's post-quantum private keys (ML-KEM-1024, ML-DSA-87); their seed files (0600, next to
+        ``server_key.pem``) are created on first use."""
+        if self._pq is None:
+            self._pq = (mlkem_private(self._secret_file("server_mlkem.key", lambda: secrets.token_bytes(64))),
+                        mldsa_private(self._secret_file("server_mldsa.key", lambda: secrets.token_bytes(32))))
+        return self._pq
+
+    @property
+    def pq_kem(self) -> Any:
+        """Izmir's ML-KEM-1024 private key: post-quantum pairing requests are sealed to it."""
+        return self._pq_keys()[0]
+
+    @property
+    def pq_dsa(self) -> Any:
+        """Izmir's ML-DSA-87 private key: signs every answer to a post-quantum device."""
+        return self._pq_keys()[1]
+
+    @property
+    def pq_public(self) -> tuple[bytes, bytes]:
+        """Izmir's post-quantum public keys (ML-KEM-1024, ML-DSA-87), as apps download them."""
+        return mlkem_public(self.pq_kem), mldsa_public(self.pq_dsa)
+
+    @property
+    def pq_fingerprint(self) -> bytes:
+        """SHA-384 of both post-quantum public keys, put in the pairing QR."""
+        return pq_fingerprint(*self.pq_public)
 
     def wrap(self, value: bytes, aad: str) -> bytes:
         """Seal a secret with the master key."""
