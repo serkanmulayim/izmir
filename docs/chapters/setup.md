@@ -15,7 +15,7 @@
 ```
 # install and set up: once, in the main profile
 hermes plugins install serkanmulayim/izmir     # answer y to "Enable 'izmir' now?"
-hermes izmir setup                             # route, phone's address, passphrase, profiles, home chat (section 2)
+hermes izmir setup                             # route, address, ECC-only phones, passphrase, profiles, home chat (section 2)
 hermes gateway restart                         # also restarts the gateway's other platforms
 hermes izmir pair                              # QR for your app: one use, 5 minutes
 
@@ -43,8 +43,8 @@ hermes plugins remove izmir
 
 ## 2. Setup
 
-`hermes izmir setup` asks for the **route**, the **address** your phone dials (it goes into the pairing QR), an
-optional **pairing passphrase**, the **profiles** to serve, the [home chat](#4-home-chat) and
+`hermes izmir setup` asks for the **route**, the **address** your phone dials (it goes into the pairing QR),
+whether to allow [ECC-only phones](#ecc-only-phones), an optional **pairing passphrase**, the **profiles** to serve, the [home chat](#4-home-chat) and
 [voice messages](#5-voice-messages). Find how your phone reaches Hermes:
 
 | How the phone reaches Hermes | Route | Address | Also needed |
@@ -73,8 +73,8 @@ choose how to trust the server when they pair, so switching to or from route 3 m
 
 ### Post-quantum
 
-There is no setting and no setup question. Every pairing QR offers post-quantum mode, and each phone gets the
-best mode it supports ([the two modes](encryption-and-pairing-protocol.md#the-two-modes)):
+Post-quantum mode needs nothing turned on. Every pairing QR offers it, and each phone gets the best mode it
+supports ([the two modes](encryption-and-pairing-protocol.md#the-two-modes)):
 
 | Phone | Pairs with |
 |---|---|
@@ -88,6 +88,30 @@ best mode it supports ([the two modes](encryption-and-pairing-protocol.md#the-tw
 - A Hermes whose Python `cryptography` lacks ML-KEM and ML-DSA (it needs OpenSSL 3.5 or newer) works as before
   post-quantum mode existed: P-256 for every phone. `status` and the log say why.
 - What this protects and what it does not: [security](security.md#26-an-attacker-who-can-break-elliptic-curve-cryptography).
+
+### ECC-only phones
+
+**ECC-only phone**: a phone that supports only elliptic-curve cryptography (ECC, here P-256) and no post-quantum
+cryptography (PQC): a system below Android 17 or iOS 26, or an older app version. It pairs in
+[P-256 mode](encryption-and-pairing-protocol.md#the-two-modes).
+
+`setup` asks: "Allow phones that only support elliptic-curve cryptography (ECC)?" The default is yes.
+Without the question: `hermes izmir setup --no-ecc-only-phones` or `--ecc-only-phones`.
+
+| Answer | Effect |
+|---|---|
+| yes (default) | Every phone can pair; an ECC-only phone pairs with P-256 |
+| no | A pairing without the post-quantum capabilities is refused (`pq_required`); the app shows why. Applies at once, without a restart |
+
+- Why "no": all paired phones share the same keys, so one ECC-only phone leaves every chat without post-quantum
+  protection ([security](security.md#26-an-attacker-who-can-break-elliptic-curve-cryptography)).
+- "No" does not remove P-256 from pairing. A phone with PQC still pairs with P-256 **together with** ML-KEM-1024
+  and ML-DSA-87; only phones that have P-256 alone are refused.
+- Switching to "no" while ECC-only phones are paired: `setup` lists them, says that they will stop working and
+  asks. With yes it revokes them (a [key rotation](encryption-and-pairing-protocol.md#7-key-rotation) follows);
+  without it nothing changes. `--yes` answers the question.
+- A Hermes whose Python lacks the algorithms cannot switch to "no": no phone could pair then. `setup` says so.
+- `hermes izmir status` shows the answer in the line "ECC-only phones".
 
 ## 3. Pairing
 

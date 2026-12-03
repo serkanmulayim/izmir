@@ -219,29 +219,40 @@ def relock_all(devices: "Store") -> dict[str, int]:
 
 
 def load_shared_config() -> Optional[dict[str, Any]]:
-    """The deployment-wide settings {host, port, app_address, tls_proxy}, or None if not set up yet."""
+    """The deployment-wide settings {host, port, app_address, tls_proxy, ecc_only}, or None if not set up yet.
+    ``ecc_only``: phones that pair with P-256 only are allowed (the default)."""
     path = deployment_dir() / "config.json"
     try:
         data = json.loads(path.read_text())
         return {"host": str(data["host"]), "port": int(data["port"]),
-                "app_address": str(data.get("app_address") or ""), "tls_proxy": bool(data.get("tls_proxy", False))}
+                "app_address": str(data.get("app_address") or ""), "tls_proxy": bool(data.get("tls_proxy", False)),
+                "ecc_only": bool(data.get("ecc_only", True))}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
 def save_shared_config(host: str, port: int, app_address: Optional[str] = None,
-                       tls_proxy: Optional[bool] = None) -> None:
-    """Write the deployment-wide settings (used by every profile); ``app_address`` or ``tls_proxy`` None keeps
-    the saved value. ``tls_proxy``: HTTPS ends at a proxy (e.g. Cloudflare Tunnel) that forwards to Izmir."""
+                       tls_proxy: Optional[bool] = None, ecc_only: Optional[bool] = None) -> None:
+    """Write the deployment-wide settings (used by every profile); ``app_address``, ``tls_proxy`` or ``ecc_only``
+    None keeps the saved value. ``tls_proxy``: HTTPS ends at a proxy (e.g. Cloudflare Tunnel) that forwards to
+    Izmir. ``ecc_only``: phones that pair with P-256 only are allowed."""
     path = deployment_dir() / "config.json"
     saved = load_shared_config() or {}
     if app_address is None:
         app_address = saved.get("app_address", "")
     if tls_proxy is None:
         tls_proxy = saved.get("tls_proxy", False)
-    path.write_text(json.dumps({"host": host, "port": port, "app_address": app_address, "tls_proxy": tls_proxy},
-                               indent=2) + "\n")
+    if ecc_only is None:
+        ecc_only = saved.get("ecc_only", True)
+    path.write_text(json.dumps({"host": host, "port": port, "app_address": app_address, "tls_proxy": tls_proxy,
+                                "ecc_only": ecc_only}, indent=2) + "\n")
     path.chmod(0o600)
+
+
+def ecc_only_allowed() -> bool:
+    """Whether phones that support only elliptic-curve cryptography (P-256, no post-quantum part) may pair; the
+    setup question, yes unless it was answered with no. Read each time, so a change applies without a restart."""
+    return (load_shared_config() or {}).get("ecc_only", True)
 
 
 def load_passphrase() -> Optional[tuple[bytes, bytes]]:
@@ -404,10 +415,16 @@ class Store:
         return True
 
     def devices(self) -> list[dict[str, Any]]:
-        """All devices, newest first; ``pq``: paired in post-quantum mode; ``caps``: the capabilities it listed when pairing."""
+        """All devices, newest first; ``pq``: paired in post-quantum mode; ``caps``: the capabilities it listed
+        when pairing; ``paired``: its pairing finished (it has keys)."""
         rows = self._db.execute("SELECT id, name, created, last_seen, revoked, caps, kem_public IS NOT NULL AND "
-                                "dsa_public IS NOT NULL AS pq FROM devices ORDER BY created DESC")
-        return [{**dict(r), "pq": bool(r["pq"])} for r in rows]
+                                "dsa_public IS NOT NULL AS pq, sign_public IS NOT NULL AS paired FROM devices "
+                                "ORDER BY created DESC")
+        return [{**dict(r), "pq": bool(r["pq"]), "paired": bool(r["paired"])} for r in rows]
+
+    def ecc_only_devices(self) -> list[dict[str, Any]]:
+        """The paired devices that are not revoked and use P-256 only (no post-quantum keys), newest first."""
+        return [d for d in self.devices() if not d["revoked"] and not d["pq"] and d["paired"]]
 
     def revoke_device(self, device_id_prefix: str) -> int:
         """Revoke devices whose id starts with the given prefix and start a new KEK; returns how many."""

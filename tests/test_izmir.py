@@ -372,7 +372,7 @@ def test_pairing_passphrase(env, monkeypatch, capsys):
     for answer, hidden, expect in (("y", (secret, secret), True), ("", (), True),
                                    ("c", ("another long one", "another long one"), True), ("r", (), False)):
         before = store.load_passphrase()
-        feed = iter(["1", "my-hermes:8790", answer, "", "", ""])  # …, profiles, home chat, voice (kept)
+        feed = iter(["1", "my-hermes:8790", "", answer, "", "", ""])  # …, ECC-only phones, …, profiles, home chat, voice (kept)
         monkeypatch.setattr("builtins.input", lambda q: next(feed))
         monkeypatch.setattr(cli, "this_machine", lambda host: ["100.101.1.2"])
         typed(*hidden)
@@ -779,7 +779,7 @@ def test_shared_settings_are_kept_unless_a_change_is_confirmed(env, monkeypatch,
     from importlib import import_module
     store = import_module(manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0] + ".store")
     assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8790, "app_address": "",
-                                         "tls_proxy": False}  # from the fixture
+                                         "tls_proxy": False, "ecc_only": True}  # from the fixture
     answers: list = []
     monkeypatch.setattr("builtins.input", lambda q: answers.append(q) or "n")
     _cli(manager, izmir_cmd="setup", port=8800, host=None, name="", yes=False, app_address=None)
@@ -790,7 +790,7 @@ def test_shared_settings_are_kept_unless_a_change_is_confirmed(env, monkeypatch,
     # No change asked: no question; the app address is saved without one and goes into the pairing text.
     _cli(manager, izmir_cmd="setup", port=None, host=None, name="", yes=False, app_address="192.168.1.30:8790")
     assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8800, "app_address": "192.168.1.30:8790",
-                                         "tls_proxy": False}
+                                         "tls_proxy": False, "ecc_only": True}
     _cli(manager, izmir_cmd="status")
     out = capsys.readouterr().out
     assert "127.0.0.1:8800" in out and "192.168.1.30:8790" in out
@@ -1507,17 +1507,17 @@ def test_https_proxy_route(env, monkeypatch, capsys):
         crypto.pairing_text("h:1", "ABCD-EFGH", crypto.public_bytes(ec.generate_private_key(ec.SECP256R1())), b"\0" * 32, 0x04)
     # Interactive re-run: the route is asked again (Enter keeps 3); choosing 1 switches back and warns.
     monkeypatch.setattr(cli, "_profiles", lambda: [("default", True)])
-    answers = iter(["", "", "", "", "", ""])  # route, address, passphrase, profiles, home chat, voice: kept
+    answers = iter(["", "", "", "", "", "", ""])  # route, address, ECC-only phones, passphrase, profiles, home chat, voice: kept
     monkeypatch.setattr("builtins.input", lambda q: next(answers))
     cli.interactive_setup_all()
     assert store.load_shared_config()["tls_proxy"] is True
     monkeypatch.setattr(cli, "this_machine", lambda host: [])  # 192.168.1.30 is another computer (the tunnel)
-    answers = iter(["1", "192.168.1.30:8790", "", "", "", ""])
+    answers = iter(["1", "192.168.1.30:8790", "", "", "", "", ""])
     cli.interactive_setup_all()
     out = capsys.readouterr().out
     assert "must pair again" in out
     assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8790, "app_address": "192.168.1.30:8790",
-                                          "tls_proxy": False}
+                                          "tls_proxy": False, "ecc_only": True}
 
 
 def test_setup_routes(env, monkeypatch, capsys):
@@ -1534,7 +1534,7 @@ def test_setup_routes(env, monkeypatch, capsys):
 
     def run(*answers):
         """Interactive setup with these answers; returns what it printed and the saved settings."""
-        feed = iter(answers[:-1] + ("",) + answers[-1:] + ("", ""))  # Enter at passphrase, home chat, voice
+        feed = iter(answers[:-1] + ("", "") + answers[-1:] + ("", ""))  # Enter at ECC-only phones, passphrase, home chat, voice
         monkeypatch.setattr("builtins.input", lambda q: next(feed))
         cli.interactive_setup_all()
         return capsys.readouterr().out, store.load_shared_config()
@@ -1542,7 +1542,8 @@ def test_setup_routes(env, monkeypatch, capsys):
     capsys.readouterr()
     # 2) Directly: all interfaces, this machine's LAN IP suggested (Enter takes it), certificate pinning.
     out, shared = run("2", "", "")
-    assert shared == {"host": "0.0.0.0", "port": 8790, "app_address": "192.168.1.20:8790", "tls_proxy": False}
+    assert shared == {"host": "0.0.0.0", "port": 8790, "app_address": "192.168.1.20:8790", "tls_proxy": False,
+                      "ecc_only": True}
     assert "certificate pinning" in out and "all of this machine's networks" in out and "Note:" not in out
     out, shared = run("", "", "")  # a re-run keeps route and address
     assert shared["host"] == "0.0.0.0" and shared["app_address"] == "192.168.1.20:8790"
@@ -1559,7 +1560,7 @@ def test_setup_routes(env, monkeypatch, capsys):
     for address in ("my-hermes:8790", "192.168.1.30:8790"):
         out, shared = run("1", address, "")
         assert "Note:" not in out and shared == {"host": "127.0.0.1", "port": 8790, "app_address": address,
-                                                 "tls_proxy": False}
+                                                 "tls_proxy": False, "ecc_only": True}
         assert "tailscale serve --bg --tcp=8790" in out and "ssh -N -g -L 8790:127.0.0.1:8790" in out
     # An address that can't be resolved now is not judged.
     out, shared = run("2", "offline:8790", "")
@@ -1574,7 +1575,7 @@ def test_setup_routes(env, monkeypatch, capsys):
     assert "Hermes runs in a container" not in out and "192.168.1.30 is not this machine's address" in out
     # 3) HTTPS proxy: 127.0.0.1, port 443 added, public certificate, re-pairing said.
     out, shared = run("3", "izmir.example.com", "")
-    assert shared == {"host": "127.0.0.1", "port": 8790, "app_address": "izmir.example.com:443", "tls_proxy": True}
+    assert shared == {"host": "127.0.0.1", "port": 8790, "app_address": "izmir.example.com:443", "tls_proxy": True, "ecc_only": True}
     assert "public certificate authorities" in out and "must pair again" in out and "originServerName" in out
 
 
@@ -2377,3 +2378,247 @@ def test_interrupted_relock_loses_nothing_and_keys_are_retired_only_when_unused(
     finally:
         for store in (main, work, devices):
             store.close()
+
+
+def test_setting_that_refuses_ecc_only_phones(env, monkeypatch, capsys, caplog):
+    """The setup question "allow phones that only support elliptic-curve cryptography?": yes by default; with no,
+    a pairing without the post-quantum capabilities is refused with a clear sentence, the ECC-only phones paired
+    are revoked after a confirmation (none without it), and the hybrid pairing itself is unchanged."""
+    registry, manager, tmp_path = env
+    received: list = []
+    adapter = _adapter(registry, monkeypatch, received)
+    crypto = _crypto(adapter)
+    package = manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0]
+    cli, store = sys.modules[package + ".cli"], sys.modules[package + ".store"]
+    pq_caps = list(crypto.PQ_CAPS)
+    setup = dict(izmir_cmd="setup", port=None, host=None, name="", app_address=None)
+
+    def status() -> str:
+        """The `status` line about ECC-only phones."""
+        capsys.readouterr()
+        _cli(manager, izmir_cmd="status")
+        return next(l for l in capsys.readouterr().out.splitlines() if l.startswith("ECC-only phones:"))
+
+    def ask(*answers) -> tuple[list, str]:
+        """Run the interactive setup with Enter everywhere except the ECC-only question and its confirmation;
+        returns (the questions asked, what was printed)."""
+        asked, feed = [], iter(answers)
+
+        def answer(question: str) -> str:
+            """Answer one terminal question."""
+            asked.append(question)
+            return next(feed) if "elliptic-curve" in question or "Revoke them" in question else ""
+
+        monkeypatch.setattr("builtins.input", answer)
+        monkeypatch.setattr(cli, "_profiles", lambda: [("default", True)])
+        monkeypatch.setattr(cli, "this_machine", lambda host: ["127.0.0.1"])
+        capsys.readouterr()
+        cli.interactive_setup_all()
+        return asked, capsys.readouterr().out
+
+    # a. The default: allowed; the question is asked with "y" as the kept answer, and Enter changes nothing.
+    assert store.ecc_only_allowed() and status().startswith("ECC-only phones:  allowed")
+    asked, out = ask("")
+    question = next(q for q in asked if "elliptic-curve" in q)
+    assert question == "Allow phones that only support elliptic-curve cryptography (ECC)? (y/n) [y]: "
+    assert "below Android 17 or iOS 26" in out and "still uses P-256 together with ML-KEM and ML-DSA" in out
+    assert store.ecc_only_allowed()
+
+    async def flow():
+        with caplog.at_level("INFO"):
+            assert await adapter.connect()
+        base = f"https://127.0.0.1:{adapter.port}"
+        client = lambda: httpx.AsyncClient(base_url=base, timeout=10, verify=False)  # noqa: E731
+        try:
+            async with client() as h1, client() as h2, client() as h3, client() as h4, client() as h5, client() as h6:
+                old_app = App(h1, crypto, caps=None)  # an older app version: no capability list
+                old_phone = App(h2, crypto, caps=[])  # an older phone: an empty list
+                gone = App(h3, crypto, caps=None)  # an ECC-only phone that was revoked before
+                modern = App(h4, crypto, caps=pq_caps)
+                for app, name in ((old_app, "Old app"), (old_phone, "Old phone"), (gone, "Gone"), (modern, "Modern")):
+                    assert (await app.pair(_pair_code(manager, capsys), name)).status_code == 200
+                assert modern.pq and not old_app.pq and not old_phone.pq
+                _cli(manager, izmir_cmd="revoke", device_id=gone.device_id[:8])
+                conv = uuid.uuid4().hex
+                assert (await old_app.send("default", conv, "from the old app")).status_code == 200
+                await _wait_for(lambda: len(received) == 1)
+                kek_before = adapter._keys.keyring.current()[0]
+
+                # c. Switching to "no" without confirming: the phones are listed, nothing changes.
+                answers: list = []
+                monkeypatch.setattr("builtins.input", lambda q: answers.append(q) or "n")
+                capsys.readouterr()
+                _cli(manager, **setup, yes=False, ecc_only_phones=False)
+                out = capsys.readouterr().out
+                assert "2 paired device(s) use elliptic-curve cryptography only and will stop working" in out
+                assert old_app.device_id[:12] in out and "Old app" in out and "Old phone" in out
+                assert "Gone" not in out and "Modern" not in out  # not the revoked one, not the post-quantum one
+                assert len(answers) == 1 and "Revoke them" in answers[0] and "Nothing changed" in out
+                assert store.ecc_only_allowed() and adapter._keys.keyring.current()[0] == kek_before
+                assert (await h1.get("/v1/profiles")).status_code == 200
+                assert (await h2.get("/v1/profiles")).status_code == 200
+                # The same through the interactive setup: "n" to the question, "n" to the confirmation.
+                asked, out = ask("n", "n")
+                assert "will stop working" in out and "Nothing changed" in out and store.ecc_only_allowed()
+                assert (await h1.get("/v1/profiles")).status_code == 200
+
+                # c. Confirmed: both ECC-only phones are revoked, a new KEK starts, the post-quantum phone goes on.
+                asked, out = ask("n", "y")
+                assert "Revoked 2 device(s)" in out and "locked again with the new key" in out
+                assert "Only phones with post-quantum cryptography (PQC) can pair now" in out
+                assert not store.ecc_only_allowed()
+                assert json.loads((store.deployment_dir() / "config.json").read_text())["ecc_only"] is False
+                assert (await h1.get("/v1/profiles")).status_code == 401
+                assert (await h2.get("/v1/profiles")).status_code == 401
+                assert adapter._keys.ecc_only_devices() == []
+                assert adapter._keys.keyring.current()[0] != kek_before
+                assert adapter._store.kek_ids_in_use() == {adapter._keys.keyring.current()[0]}
+                await modern.refresh_keys()
+                texts = [e["data"]["body"]["text"] for e in (await modern.sync("default"))["events"]
+                         if e["kind"] == "message"]
+                assert texts == ["from the old app"]  # what the revoked phone wrote stays readable
+                assert (await modern.send("default", conv, "still here")).status_code == 200
+                line = status()
+                assert line.startswith("ECC-only phones:  refused") and "P-256 together with ML-KEM and ML-DSA" in line
+                asked, _ = ask("")  # a re-run shows "n" as the kept answer; Enter keeps it and asks nothing more
+                assert any(q.endswith("(ECC)? (y/n) [n]: ") for q in asked) and not store.ecc_only_allowed()
+                assert not any("Revoke them" in q for q in asked)
+
+                # b. A pairing without the post-quantum capabilities is refused with a clear sentence; no restart.
+                adapter._hub._pair_attempts.clear()  # this test pairs more often than the limit of ten a minute
+                text = _pair_code(manager, capsys)
+                for caps in (None, [], ["ml-kem-1024"], ["something-else"]):
+                    r = await App(h5, crypto, caps=caps).pair(text, "older phone")
+                    assert r.status_code == 403 and r.json()["error"]["code"] == "pq_required", r.text
+                    sentence = r.json()["error"]["message"]
+                    assert sentence.startswith("This Hermes accepts only phones with post-quantum cryptography (PQC).")
+                    assert "Android 17 or newer" in sentence and "iOS 26 or newer" in sentence
+                # A capable phone whose code lost its post-quantum part gets the more exact answer, as before.
+                r = await App(h5, crypto, caps=pq_caps).pair(text, "capable", force_classic=True)
+                assert r.status_code == 403 and r.json()["error"]["code"] == "pq_expected"
+                # None of these used the code up: a phone with post-quantum cryptography pairs with it, hybrid
+                # as always (P-256 keys together with ML-KEM and ML-DSA keys).
+                second = App(h5, crypto, caps=pq_caps)
+                assert (await second.pair(text, "second modern")).status_code == 200 and second.pq
+                device = adapter._keys.device(second.device_id)
+                assert device["pq"] and len(device["agree_public"]) == 65 and device["kem_public"] and device["dsa_public"]
+                assert (await second.send("default", conv, "from the second")).status_code == 200
+                adapter._hub._pair_attempts.clear()
+                # The refusal does not tell whether a code is valid: a wrong code gets the same answer.
+                r = await App(h6, crypto, caps=None).pair(_pair_code(manager, capsys), "older phone", code="AAAA-AAAA")
+                assert r.status_code == 403 and r.json()["error"]["code"] == "pq_required"
+
+                # Allowed again (the flag, no question needed): an older phone pairs with P-256.
+                capsys.readouterr()
+                _cli(manager, **setup, yes=False, ecc_only_phones=True)
+                assert "can pair again" in capsys.readouterr().out and store.ecc_only_allowed()
+                back = App(h6, crypto, caps=None)
+                assert (await back.pair(_pair_code(manager, capsys), "back")).status_code == 200 and not back.pq
+                assert status().startswith("ECC-only phones:  allowed")
+
+                # c. With --yes the revocation needs no question.
+                monkeypatch.setattr("builtins.input", lambda q: pytest.fail(f"asked: {q}"))
+                capsys.readouterr()
+                _cli(manager, **setup, yes=True, ecc_only_phones=False)
+                assert "Revoked 1 device(s)" in capsys.readouterr().out and not store.ecc_only_allowed()
+                assert (await h6.get("/v1/profiles")).status_code == 401
+                # Nothing to revoke: switching off and on again asks nothing and revokes nothing.
+                _cli(manager, **setup, yes=False, ecc_only_phones=True)
+                _cli(manager, **setup, yes=False, ecc_only_phones=False)
+                out = capsys.readouterr().out
+                assert "will stop working" not in out and not store.ecc_only_allowed()
+                assert (await h4.get("/v1/profiles")).status_code == 200  # the post-quantum phones were never touched
+                assert (await h5.get("/v1/profiles")).status_code == 200
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+    assert not any("refused (setup setting)" in r.getMessage() for r in caplog.records)  # it was allowed at start
+    # The gateway's log says it at start when such phones are refused.
+    second = _adapter(registry, monkeypatch, [])
+
+    async def restart():
+        with caplog.at_level("INFO"):
+            assert await second.connect()
+        await second.disconnect()
+
+    asyncio.run(restart())
+    assert any("elliptic-curve cryptography are refused" in r.getMessage() for r in caplog.records)
+
+    # d. A Hermes whose Python lacks the algorithms cannot switch to "no", and says why.
+    _cli(manager, **setup, yes=True, ecc_only_phones=True)
+    monkeypatch.setattr(crypto, "pq_available", lambda: False)
+    capsys.readouterr()
+    _cli(manager, **setup, yes=True, ecc_only_phones=False)
+    out = capsys.readouterr().out
+    assert "Not changed" in out and "no phone could pair then" in out and "OpenSSL 3.5" in out
+    assert store.ecc_only_allowed() and status().startswith("ECC-only phones:  allowed")
+    asked, out = ask("n")
+    assert "Not changed" in out and store.ecc_only_allowed() and not any("Revoke them" in q for q in asked)
+    # If the algorithms disappear after the setting was made (a changed Python), status and the log say that
+    # no phone can pair and how to get out.
+    monkeypatch.setattr(crypto, "pq_available", lambda: True)
+    _cli(manager, **setup, yes=True, ecc_only_phones=False)
+    monkeypatch.setattr(crypto, "pq_available", lambda: False)
+    line = status()
+    assert "no phone can pair now" in line and "--ecc-only-phones" in line
+    third = _adapter(registry, monkeypatch, [])
+
+    async def broken():
+        with caplog.at_level("ERROR"):
+            assert await third.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{third.port}", timeout=10, verify=False) as http:
+                r = await App(http, crypto, caps=None).pair(_pair_code(manager, capsys), "older phone")
+                assert r.status_code == 403 and r.json()["error"]["code"] == "pq_required"
+        finally:
+            await third.disconnect()
+
+    asyncio.run(broken())
+    assert any("No phone can pair" in r.getMessage() for r in caplog.records)
+    # A config file from before the setting has no entry: such phones are allowed.
+    path = store.deployment_dir() / "config.json"
+    data = json.loads(path.read_text())
+    del data["ecc_only"]
+    path.write_text(json.dumps(data))
+    assert store.ecc_only_allowed() and store.load_shared_config()["ecc_only"] is True
+    store.save_shared_config(data["host"], data["port"], app_address="x:1")  # another setting keeps it
+    assert store.ecc_only_allowed()
+
+
+def test_gateway_setup_wizard_asks_about_ecc_only_phones(env, monkeypatch, capsys):
+    """Izmir's step in `hermes gateway setup` asks the same question, with the saved answer as its default."""
+    _, manager, _ = env
+    package = manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0]
+    from importlib import import_module
+    wizard, store = import_module(package + ".wizard"), sys.modules[package + ".store"]
+    import hermes_cli.gateway_setup_wizard as gateway_wizard
+    import hermes_cli.setup as hermes_setup
+    monkeypatch.setattr(gateway_wizard, "confirm_reconfigure", lambda *a: True)
+    monkeypatch.setattr(hermes_setup, "prompt", lambda question, default="": default)
+    asked: list = []
+
+    def run(allow: bool) -> str:
+        """One wizard run that answers the ECC-only question with ``allow`` and everything else with no."""
+        def yes_no(question: str, default: bool) -> bool:
+            """Record the question and its default; answer."""
+            asked.append((question.strip(), default))
+            return allow if "elliptic-curve" in question else False
+
+        monkeypatch.setattr(hermes_setup, "prompt_yes_no", yes_no)
+        asked.clear()
+        capsys.readouterr()
+        wizard.interactive_setup()
+        return capsys.readouterr().out
+
+    out = run(True)
+    assert ("Allow phones that only support elliptic-curve cryptography (ECC)?", True) in asked
+    assert "below Android 17 or iOS 26" in out and store.ecc_only_allowed()
+    out = run(False)  # no ECC-only phone is paired: no confirmation is needed
+    assert not store.ecc_only_allowed() and "Only phones with post-quantum cryptography (PQC) can pair now" in out
+    assert not any("Revoke them" in q for q, _ in asked)
+    run(False)
+    assert ("Allow phones that only support elliptic-curve cryptography (ECC)?", False) in asked  # the saved answer
+    assert not store.ecc_only_allowed()
+    out = run(True)
+    assert store.ecc_only_allowed() and "can pair again" in out

@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import crypto
 from .openapi import ROUTES
-from .store import Store, load_passphrase
+from .store import Store, ecc_only_allowed, load_passphrase
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,9 @@ PQ_SIGNATURE_HEADER = "X-Izmir-Signature-PQ"  # post-quantum devices: the ML-DSA
 TOKEN_HEADER = "X-Izmir-Token"  # unsigned calls, when Izmir has a passphrase: the token derived from it
 UNSIGNED_PATHS = tuple(r.path for r in ROUTES if not r.signed)  # the only requests without signing
 HUB_VERSION = 1  # interface between the shared hub and each profile's plugin copy
+# Answer to a P-256-only pairing request when the setup setting refuses such phones (error code pq_required).
+PQ_REQUIRED = ("This Hermes accepts only phones with post-quantum cryptography (PQC). This phone or app version does "
+               "not support it: PQC needs Android 17 or newer, or iOS 26 or newer, and the newest app.")
 SYNC_RECHECK_S = 2.0  # a waiting sync re-reads the store this often: picks up messages written by `hermes send`
 HUB_MODULE = "_izmir_hub"  # sys.modules key: each profile has its own copy of this plugin, the hub is shared
 MAX_BODY_BYTES = 256 * 1024  # request body limit for JSON calls
@@ -337,10 +340,16 @@ class Hub:
             logger.info("[Izmir] HTTPS self-check passed on port %s", self.port)
         if crypto.pq_available():
             logger.info("[Izmir] Post-quantum pairing is on for phones that support it")
+            if not ecc_only_allowed():
+                logger.info("[Izmir] Phones that support only elliptic-curve cryptography are refused (setup setting)")
         else:  # works as before post-quantum existed: P-256 for every phone
             logger.warning("[Izmir] Post-quantum pairing is not available, every phone pairs with P-256: this "
                            "Hermes's Python cannot do ML-KEM and ML-DSA (its `cryptography` needs OpenSSL 3.5 or "
                            "newer)")
+            if not ecc_only_allowed():
+                logger.error("[Izmir] No phone can pair: the setup setting refuses phones with elliptic-curve "
+                             "cryptography only, and post-quantum pairing is not available. Run `hermes izmir "
+                             "setup --ecc-only-phones`, or update Hermes.")
 
     @property
     def port(self) -> int:
@@ -553,6 +562,9 @@ class Hub:
             return _error(403, "pq_expected", "This phone supports post-quantum pairing, but the pairing code it "
                                               "used had no post-quantum part. Run `hermes izmir pair` and scan "
                                               "the new code.")
+        if not pq and not ecc_only_allowed():
+            # The setup setting: phones with P-256 only are refused. The code is not used up.
+            return _error(403, "pq_required", PQ_REQUIRED)
         device_id = self.devices.redeem_pair_code(code, device_name)
         if device_id is None:
             self.devices.count_failed_guess()

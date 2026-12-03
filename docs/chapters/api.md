@@ -168,7 +168,7 @@ HTTPS proxy that limits request time ([proxy route](setup.md#2-setup); Cloudflar
 
 Errors: HTTP status plus `{"error": {"code", "message"}}`. Codes: `unauthorized` / `bad_signature` / `bad_time` /
 `replayed` / `pq_signature_required` (401), `pq_expected` / `pq_unavailable` (403, pairing in the wrong
-[mode](encryption-and-pairing-protocol.md#steps-in-post-quantum-mode)), `bad_code` / `bad_passphrase` / `passphrase_required` / `not_allowed` (403), `unknown_profile` / `not_found` (404), `card_closed` /
+[mode](encryption-and-pairing-protocol.md#steps-in-post-quantum-mode)), `pq_required` (403, pairing with P-256 only while the setup setting [refuses ECC-only phones](setup.md#ecc-only-phones); apps show its `message`), `bad_code` / `bad_passphrase` / `passphrase_required` / `not_allowed` (403), `unknown_profile` / `not_found` (404), `card_closed` /
 `exists` / `last_profile` (409), `deleted` (410), `too_big` (413), `app_outdated` / `server_outdated` / `bad_protocol` (426),
 `rate_limited` (429); 400: `bad_pairing`, `bad_enc`, `bad_type`, `bad_value`, `bad_id`, `bad_text`, `bad_title`, `bad_name`,
 `bad_file`, `bad_query`, `bad_request`, `empty`.

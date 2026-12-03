@@ -58,6 +58,10 @@ def setup(parser: argparse.ArgumentParser) -> None:
                    help="HTTPS ends at a proxy in front of Izmir (Cloudflare Tunnel, Caddy, nginx); apps then check "
                         "the proxy's public certificate instead of pinning Izmir's. Apps paired before a change "
                         "pair again")
+    s.add_argument("--ecc-only-phones", action=argparse.BooleanOptionalAction, default=None,
+                   help="Allow phones that only support elliptic-curve cryptography (below Android 17 or iOS 26); "
+                        "--no-ecc-only-phones refuses them and revokes the ones paired (asks first, or --yes). "
+                        "Pairing with post-quantum cryptography still uses P-256 together with ML-KEM and ML-DSA")
     s.add_argument("--name", default="", help="Name of this profile in the app (default: the profile name)")
     s.add_argument("--yes", action="store_true", help="Change the shared address or port without asking")
     s.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)  # used for linked profiles
@@ -240,6 +244,63 @@ def post_quantum_line() -> str:
         return (f"on for every phone that supports it (Android 17+, iOS 26+); others pair with P-256 "
                 f"(each phone's mode: {_cmd()} devices)")
     return f"not available, every phone pairs with P-256: {PQ_MISSING}"
+
+
+ECC_ONLY_QUESTION = "Allow phones that only support elliptic-curve cryptography (ECC)?"  # the setup question
+ECC_ONLY_HELP = ("Phones below Android 17 or iOS 26, and older app versions, support only elliptic-curve "
+                 "cryptography (ECC, P-256) and need this.\nAll paired phones share the same keys, so one such phone "
+                 "leaves every chat without post-quantum protection. With \"no\" only phones with post-quantum "
+                 "cryptography (PQC) can pair; their pairing still uses P-256 together with ML-KEM and ML-DSA.")
+
+
+def settle_ecc_only(allow: bool, confirm: Callable[[str], bool]) -> bool:
+    """Apply the answer to the setup question "allow ECC-only phones?"; returns the setting afterwards (True =
+    allowed). Refusing them needs the post-quantum algorithms on this Hermes, and revokes the ECC-only phones
+    that are paired, after ``confirm`` says yes; without it nothing changes."""
+    shared = load_shared_config()
+    if shared is None:
+        raise SystemExit(f"izmir: run `{_cmd()} setup` first.")
+    if allow == shared["ecc_only"]:
+        return allow
+    if allow:
+        save_shared_config(shared["host"], shared["port"], ecc_only=True)
+        print("  ✓ Phones that only support elliptic-curve cryptography can pair again.")
+        return True
+    if not crypto.pq_available():
+        print(f"  Not changed: ECC-only phones cannot be refused here, because no phone could pair then: {PQ_MISSING}")
+        return True
+    store = devices_store()
+    try:
+        old = store.ecc_only_devices()
+        if old:
+            print(f"  {len(old)} paired device(s) use elliptic-curve cryptography only and will stop working:")
+            for d in old:
+                print(f"    {d['id'][:12]}  {d['name']}  (last seen {_ago(d['last_seen'])})")
+            if not confirm("  Revoke them and refuse such phones from now on?"):
+                print("  Nothing changed: phones that only support elliptic-curve cryptography stay allowed.")
+                return True
+        save_shared_config(shared["host"], shared["port"], ecc_only=False)  # first: nobody pairs this way meanwhile
+        for d in old:
+            store.revoke_device(d["id"])
+        if old:
+            print(f"  Revoked {len(old)} device(s); a new encryption key was started.")
+            print("  " + relock_report(store).replace("\n", "\n  "))
+    finally:
+        store.close()
+    print("  ✓ Only phones with post-quantum cryptography (PQC) can pair now: Android 17+ or iOS 26+.")
+    return False
+
+
+def ecc_only_line() -> str:
+    """The answer to the setup question "allow ECC-only phones?", for `status`."""
+    if (load_shared_config() or {}).get("ecc_only", True):
+        return ("allowed: phones without post-quantum cryptography (below Android 17 or iOS 26) pair with P-256 "
+                f"only (change: {_cmd()} setup --no-ecc-only-phones)")
+    if not crypto.pq_available():
+        return (f"refused, but no phone can pair now, because post-quantum pairing is not available here. Allow "
+                f"them with `{_cmd()} setup --ecc-only-phones`, or update Hermes")
+    return ("refused: only phones with post-quantum cryptography pair (Android 17+, iOS 26+); their pairing uses "
+            "P-256 together with ML-KEM and ML-DSA")
 
 
 def keys_line() -> str:
@@ -595,6 +656,10 @@ def interactive_setup_all() -> None:
             break
     shared = settle_shared(host, None, lambda q: True, app_address, route == "3")
     print_route_help(route, shared)
+    print(f"\n{ECC_ONLY_HELP}")
+    allowed = load_shared_config()["ecc_only"]
+    answer = _prompt(f"{ECC_ONLY_QUESTION} (y/n)", "y" if allowed else "n").lower()
+    settle_ecc_only(not answer.startswith("n"), _ask)
     print(f"\nPairing passphrase (optional). {PASSPHRASE_HELP}")
     if load_passphrase():
         answer = _prompt("A passphrase is set. Keep, change or remove it? (k/c/r)", "k").lower()
@@ -666,7 +731,8 @@ def handle(args: argparse.Namespace) -> None:
         return
     if (args.izmir_cmd == "setup" and not any(getattr(args, k, None) for k in ("host", "port", "app_address", "name",
                                                                                "yes", "quiet"))
-            and getattr(args, "tls_proxy", None) is None and os.isatty(0) and os.isatty(1)):
+            and getattr(args, "tls_proxy", None) is None and getattr(args, "ecc_only_phones", None) is None
+            and os.isatty(0) and os.isatty(1)):
         if messaging_missing():
             raise SystemExit(f"izmir: {MESSAGING_HINT}")
         interactive_setup_all()
@@ -688,6 +754,8 @@ def handle(args: argparse.Namespace) -> None:
             shared = settle_shared(args.host, args.port, (lambda q: True) if args.yes else _ask, args.app_address,
                                    getattr(args, "tls_proxy", None))
             save_env_values(**profile_values(args.name))
+            if getattr(args, "ecc_only_phones", None) is not None:
+                settle_ecc_only(args.ecc_only_phones, (lambda q: True) if args.yes else _ask)
             if getattr(args, "quiet", False):
                 return
             print(f"Izmir enabled for profile '{profile_id()}'. Restart the gateway: hermes gateway restart. "
@@ -711,6 +779,7 @@ def handle(args: argparse.Namespace) -> None:
                 print("HTTPS self-check: " + https_check_line(shared))
             print("Passphrase:       " + ("set" if load_passphrase() else f"none (add one: {_cmd()} passphrase)"))
             print("Post-quantum:     " + post_quantum_line())
+            print("ECC-only phones:  " + ecc_only_line())
             print("Encryption keys:  " + keys_line())
             print("Home chat:        " + home_line())
             print("Voice messages:   " + voice_line())

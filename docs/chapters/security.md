@@ -46,7 +46,8 @@ Threats are grouped by where the attacker is. Each row: the threat, the protecti
 | Holds a phone, or a copy of its data | [2.3](#23-holding-a-phone-or-a-copy-of-its-data) |
 | Holds a copy of Izmir's folder | [2.4](#24-holding-a-copy-of-izmirs-folder) |
 | Reaches the API (a stranger, or a paired device) | [2.5](#25-on-the-api) |
-| Can break elliptic-curve cryptography, now or later | [2.6](#26-an-attacker-who-can-break-elliptic-curve-cryptography) |
+| Can break elliptic-curve cryptography (ECC), now or later | [2.6](#26-an-attacker-who-can-break-elliptic-curve-cryptography) |
+| Controls a model Hermes uses (language, speech-to-text, text-to-speech), or what Hermes's tools may do | Not covered: [out of scope](#4-out-of-scope) |
 
 ### 2.1 On the network path
 
@@ -93,35 +94,40 @@ Threats are grouped by where the attacker is. Each row: the threat, the protecti
 
 ### 2.6 An attacker who can break elliptic-curve cryptography
 
-A large quantum computer would break P-256. The attacker can act later on traffic recorded today (reading), or
-live once such a machine exists (forging). Izmir therefore pairs every device that supports it in
-[post-quantum mode](encryption-and-pairing-protocol.md#the-two-modes): ML-KEM-1024 and ML-DSA-87 next to P-256. There is nothing to turn on.
+**ECC** (elliptic-curve cryptography) is what P-256 key agreement and signatures are. A large quantum computer
+would break it. The attacker can read later what was recorded today, or forge live once such a machine exists.
+**PQC** (post-quantum cryptography) is built to resist that: here ML-KEM-1024 and ML-DSA-87.
 
-**Protection is per device.** A phone that cannot do it (older than Android 17 or iOS 26, or an older app
-version) pairs with P-256 and is always accepted. See each device's mode with `hermes izmir devices`
-(`post-quantum` or `P-256`), or in the app: Settings, the Hermes.
+Izmir pairs every phone that supports PQC (Android 17 or newer, iOS 26 or newer) with P-256 **together with**
+ML-KEM and ML-DSA ([post-quantum mode](encryption-and-pairing-protocol.md#the-two-modes)). An attacker must then
+break both. Nothing has to be turned on.
 
-| For a device paired in post-quantum mode | Protected |
+| Threat, for a phone paired with PQC | Protection |
 |---|---|
-| Recorded pairing and key deliveries are opened later, which would give the KEKs and so the content | Yes: every key also depends on an ML-KEM-1024 secret |
-| Requests are forged in the device's name | Yes: Izmir also checks an ML-DSA-87 signature |
-| Izmir's responses are forged | Yes: the app also checks Izmir's ML-DSA-87 signature |
-| The phone is pushed down to P-256 at pairing | Yes: its capability list is inside the sealed request and bound into the answer ([capabilities](encryption-and-pairing-protocol.md#capabilities)) |
+| Opens a recorded pairing or key delivery later, which gives the KEKs and so the content | Every key also depends on an ML-KEM-1024 secret |
+| Forges a request of the phone, or a response of Izmir | Each also carries an ML-DSA-87 signature, and both are checked |
+| Pushes the phone down to ECC only at pairing | Its capability list is inside the sealed request and bound into the answer ([capabilities](encryption-and-pairing-protocol.md#capabilities)) |
 
-What is not protected:
+**The weak link: an ECC-only phone.** A phone below Android 17 or iOS 26, or an older app version, pairs with
+P-256 alone. All paired phones share the same KEKs, so one such phone leaves **every** chat open to this
+attacker, also the chats of the phones paired with PQC.
 
-| Not protected | Why | What to do |
-|---|---|---|
-| HTTPS (TLS) | Unchanged: Izmir's certificate is P-256. Someone who breaks it reads ids, sizes and timing, not content | Nothing in Izmir; content stays end-to-end encrypted |
-| Phones older than Android 17 or iOS 26, and older app versions | They pair with P-256 | Update the phone's system and the app, then pair again |
-| Devices paired before post-quantum mode existed | They stay in P-256 mode | Pair again (the app says so), then `hermes izmir revoke <old id>` |
-| Everything, while one P-256 device is paired | All devices share the KEKs; the KEKs sent to a P-256 device are protected by P-256 only | Revoke the P-256 devices shown by `hermes izmir devices` (this also starts a new KEK) |
-| Content from before | KEKs that were once delivered with P-256 stay exposed to a recording of that delivery | A new KEK (`revoke` or `rotate-keys`) covers new messages only |
-| A Hermes whose Python lacks the algorithms | Every device pairs with P-256; `hermes izmir status` says why | Update Hermes (its `cryptography` needs OpenSSL 3.5 or newer) |
-| The P-256 half of the hybrid | It stays on purpose: an attacker must break both P-256 and the post-quantum algorithm, so a flaw in the newer algorithms alone does not help | Nothing |
+| To close it | How |
+|---|---|
+| See each phone's mode | `hermes izmir devices` (`post-quantum` or `P-256`), or the app's Settings |
+| Refuse ECC-only phones | Answer no to the setup question ([ECC-only phones](setup.md#ecc-only-phones)): the ones paired are revoked, new ones are refused |
+| Move a phone that became capable | The app suggests **Pair again**; then revoke its old entry |
 
-Content itself is AES-256-GCM in both modes. A quantum computer does not break AES-256 as it breaks P-256: the
-known attack (Grover's algorithm) leaves it at about 128-bit strength.
+What stays exposed to this attacker:
+
+| Not protected | Why |
+|---|---|
+| Content from the time an ECC-only phone was paired | Its KEKs travelled under P-256 alone. A rotation re-seals what is stored, but a recording made before stays readable |
+| Ids, sizes and timing | HTTPS uses a P-256 certificate. Content stays end-to-end encrypted |
+| A Hermes whose Python lacks the algorithms | Every phone pairs with P-256; `hermes izmir status` says why (update Hermes) |
+
+Content itself is AES-256-GCM in both modes; a quantum computer leaves AES-256 at about 128-bit strength
+(Grover's algorithm).
 
 ## 3. Keys
 
@@ -151,14 +157,13 @@ Added for [post-quantum mode](encryption-and-pairing-protocol.md#the-two-modes) 
 
 ## 4. Out of scope
 
-The models Hermes uses: the language model and any speech-to-text or text-to-speech model. A malicious or
-compromised model (bad weights, a supply-chain attack on a model or its packages, or a provider that is not
-trustworthy) sees the plain content Hermes gives it and can shape Hermes's answers and tool calls. Izmir protects
-the content between your app and Hermes; what a model reads and does is decided by Hermes and its configuration
-(which models and providers it uses, and command approvals, which Izmir shows as cards).
+Izmir protects content between your app and Hermes. It does not cover what happens inside Hermes:
 
-How Hermes is sandboxed: what its tools may do on the machine (run commands, read and write files, reach the
-network) is set by Hermes's own configuration, such as its terminal environment and approvals. Izmir runs inside
-the Hermes gateway with the same rights as Hermes and adds no isolation of its own.
+| Not covered | Why | Who decides |
+|---|---|---|
+| The language model (LLM) | It reads the plain content Hermes gives it and shapes the answers and tool calls. A malicious or compromised model, package or provider is not stopped by Izmir | Hermes: which model and provider, and command approvals (Izmir shows them as cards) |
+| Speech-to-text and text-to-speech models | They receive the plain audio or text of a voice message | Hermes: `stt` and `tts` settings (local or a cloud provider) |
+| What Hermes's tools may do (commands, files, network) | Izmir runs inside the Hermes gateway with the same rights and adds no isolation | Hermes: its terminal environment and approvals |
+| Data at rest on the Hermes machine | Hermes keeps its own plain session history, media cache and logs there | The machine's own protection |
 
 [← Docs index](../index.md)
