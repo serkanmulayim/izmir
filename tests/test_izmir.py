@@ -562,6 +562,7 @@ def test_restart_notices_are_passing_notices(env, monkeypatch, capsys):
                 events = (await app.sync("default"))["events"]
                 texts = [e["data"]["body"]["text"] for e in events if e["kind"] == "message" and e["data"]["sender"] == "agent"]
                 assert texts == ["A normal reply"]
+                assert [e["data"]["kind"] for e in events if e["kind"] == "notice"] == ["down", "online"]
                 notices = [e["data"]["text"] for e in events if e["kind"] == "notice"]
                 assert notices == ["⚠️ Hermes is restarting — your current task will be interrupted.",
                                    "♻️ Gateway online — Hermes is back and ready."]  # once each
@@ -571,6 +572,8 @@ def test_restart_notices_are_passing_notices(env, monkeypatch, capsys):
                     assert (await adapter.send(convs[0], notice)).success
                 events = (await app.sync("default"))["events"]
                 assert len([e for e in events if e["kind"] == "notice"]) == 4
+                boot = (await http.get("/v1/p/default/sync", params={"cursor": -1})).json()["boot"]
+                assert boot and (await app.sync("default"))["boot"] == boot  # the same while Izmir runs
         finally:
             await adapter.disconnect()
 
@@ -1351,6 +1354,14 @@ def test_purge_command_is_wired(env, capsys):
     """`hermes izmir purge --dry-run` runs through the CLI and changes nothing."""
     registry, manager, tmp_path = env
     _cli(manager, izmir_cmd="pair")  # creates the shared data folder
+    # A free port: another Izmir may answer on the default one on this machine (e.g. an app's test gateway).
+    from importlib import import_module
+    import socket
+    package = manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0]
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+    import_module(f"{package}.store").save_shared_config("127.0.0.1", free_port)
     capsys.readouterr()
     _cli(manager, izmir_cmd="purge", dry_run=True)
     out = capsys.readouterr().out

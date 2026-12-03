@@ -43,6 +43,7 @@ DEFAULT_PORT = 8790  # default listening port
 OWNER = "owner"  # user id of every paired device (one owner per profile)
 MAX_MESSAGE_LENGTH = 1_000_000  # effectively unlimited: the app shows whole messages
 THUMB_PX = 32  # longest side of the blurred image preview
+STOP_FLUSH_S = 0.5  # on disconnect, how long ended long-polls get to answer before the listener stops
 SESSION_DELETE_RETRY_S = 60  # retry interval for Hermes session deletes refused while a turn ran
 _LIVE: dict[str, "IzmirAdapter"] = {}  # chat_id → adapter that owns it (routes metrics)
 
@@ -176,14 +177,16 @@ def voice_on() -> bool:
     return stt_ready(stt, lambda name: get_scoped_secret(name, ""))
 
 
-# Hermes's gateway lifecycle notices (its English texts): shown by apps as a passing banner, not as chat messages.
-LIFECYCLE_NOTICES = ("⚠️ Hermes is shutting down", "⚠️ Hermes is restarting", "♻️ Gateway online",
-                     "♻ Gateway restarted")
+# Hermes's gateway lifecycle notices (its English texts) → their kind: apps show them as passing status, not as
+# chat messages ("down": Hermes is stopping or restarting; "online": it is back).
+LIFECYCLE_NOTICES = {"⚠️ Hermes is shutting down": "down", "⚠️ Hermes is restarting": "down",
+                     "♻️ Gateway online": "online", "♻ Gateway restarted": "online"}
 
 
-def is_lifecycle_notice(text: str) -> bool:
-    """Whether an outgoing text is one of Hermes's restart or shutdown notices."""
-    return text.strip().startswith(LIFECYCLE_NOTICES)
+def lifecycle_notice(text: str) -> Optional[str]:
+    """The kind of a Hermes restart or shutdown notice ("down" or "online"), or None for any other text."""
+    stripped = text.strip()
+    return next((kind for prefix, kind in LIFECYCLE_NOTICES.items() if stripped.startswith(prefix)), None)
 
 
 def server_name() -> str:
@@ -296,6 +299,10 @@ class IzmirAdapter(BasePlatformAdapter):
             self._retry_task.cancel()
             self._retry_task = None
         if self._hub and self._server:
+            # End this profile's long-polls first and give them a moment to deliver what they hold, e.g. Hermes's
+            # shutdown notice sent just before the gateway stops, so apps learn it is restarting.
+            self._server.close()
+            await asyncio.sleep(STOP_FLUSH_S)
             async with _hub_lock():
                 if self._hub.remove(self._server):
                     await self._hub.stop()
@@ -407,10 +414,10 @@ class IzmirAdapter(BasePlatformAdapter):
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send a full (never truncated) text message; Hermes's restart notices become one passing notice."""
-        if is_lifecycle_notice(content):
+        if kind := lifecycle_notice(content):
             if not self._store or not self._server:
                 return SendResult(success=False, error="not connected", retryable=True)
-            self._store.add_notice(content.strip())
+            self._store.add_notice(content.strip(), kind)
             self._server.notify()
             return SendResult(success=True, message_id=uuid.uuid4().hex)
         return self._post(chat_id, "text", {"text": content})
@@ -691,8 +698,9 @@ async def standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Opt
         store = Store(data_dir() / CHATS_DB, keyring=keys.keyring)
         try:
             home = home_chat()
-            if is_lifecycle_notice(message) and not media_files:  # a restart notice: a passing notice, not a message
-                store.add_notice(message.strip())
+            kind = lifecycle_notice(message)
+            if kind and not media_files:  # a restart notice: a passing notice, not a message
+                store.add_notice(message.strip(), kind)
                 return []
             if not accepts(store, chat_id, home):
                 return []

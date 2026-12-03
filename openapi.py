@@ -107,7 +107,9 @@ SCHEMAS: dict[str, Any] = {
                                                              "apps ignore unknown kinds"},
                    "data": {"type": "object"}}),
     "Sync": _obj({"events": {"type": "array", "items": _ref("Event")}, "cursor": {"type": "integer"},
-                  "more": {"type": "boolean"}, "typing": {"type": "array", "items": _STR}}),
+                  "more": {"type": "boolean"}, "typing": {"type": "array", "items": _STR},
+                  "boot": {**_STR, "description": "changes each time Izmir starts (a restart)"}},
+                 ["events", "cursor", "more", "typing"]),
     "FileResponse": _obj({"file": _obj({"id": _STR, "size": {"type": "integer"}})}),
     "CardAnswer": _obj({"value": {**_STR, "description": "one option value, or \"other\""}}),
 }

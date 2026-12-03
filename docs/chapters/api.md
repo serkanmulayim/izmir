@@ -124,10 +124,11 @@ waiting up to `wait` seconds when there are none.
 | `status` | `{message_id, conversation_id, status}` |
 | `conversation` | `{id, title:<envelope>, created, updated}` |
 | `conversation_deleted` | `{id}` |
-| `notice` | `{text, at}`: a Hermes restart or shutdown notice, for a passing banner rather than a chat message |
+| `notice` | `{text, kind, at}`: a Hermes restart or shutdown notice (`kind`: `down` while it stops or restarts, `online` when it is back), for passing status rather than a chat message |
 
 `more: true`: call again with `wait=0`. `cursor=-1` returns no events, only the latest cursor. `typing` lists
-conversations where Hermes is typing. Unknown kinds are ignored. `cursor=0` replays the whole history. Behind an
+conversations where Hermes is typing. `boot` changes each time Izmir starts: a new value means Hermes restarted
+and is back. Unknown kinds are ignored. `cursor=0` replays the whole history. Behind an
 HTTPS proxy that limits request time ([proxy route](setup.md#2-setup); Cloudflare: about
 120 s), keep `wait` below the limit, e.g. 90.
 

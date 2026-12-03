@@ -515,7 +515,7 @@ class Store:
             self._event("conversation", data)
         return data
 
-    def add_notice(self, text: str, within: float = 120.0) -> None:
+    def add_notice(self, text: str, kind: str = "", within: float = 120.0) -> None:
         """Log a passing notice for apps (sync event ``notice``). Hermes sends one notice to every active chat: a
         repeat of the latest notice within ``within`` seconds is the same notice and is skipped."""
         now = time.time()
@@ -523,7 +523,7 @@ class Store:
             last = self._db.execute("SELECT data, created FROM events WHERE kind = 'notice' ORDER BY seq DESC "
                                     "LIMIT 1").fetchone()
             if last is None or json.loads(last["data"]).get("text") != text or now - last["created"] > within:
-                self._event("notice", {"text": text, "at": now})
+                self._event("notice", {"text": text, "kind": kind, "at": now})
 
     def ensure_conversation(self, conversation_id: str, title: str) -> None:
         """Create the conversation with ``title`` if it does not exist, also after the user deleted it."""

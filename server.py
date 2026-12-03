@@ -7,6 +7,7 @@ Serves HTTPS only, with its own certificate that apps pin through the pairing QR
 default. Spec: docs/chapters/api.md and docs/chapters/encryption-and-pairing-protocol.md.
 """
 
+import secrets
 import asyncio
 import hmac
 import json
@@ -88,6 +89,7 @@ class ProfileApi:
         self._changed = asyncio.Event()  # set whenever new sync events exist
         self._typing: dict[str, float] = {}  # conversation id → typing shown until (epoch s)
         self.closed = False  # profile left the hub: wake and end long-polls
+        self.boot = ""  # the hub's boot id, set when the hub serves this profile
 
     def notify(self) -> None:
         """New events exist: wake every waiting sync call."""
@@ -222,7 +224,8 @@ class ProfileApi:
         except ValueError:
             return _error(400, "bad_query", "cursor and wait must be integers.")
         if cursor < 0:  # a client that only wants news from now on (e.g. a background notifier)
-            return web.json_response({"events": [], "cursor": self.store.last_seq(), "more": False, "typing": []})
+            return web.json_response({"events": [], "cursor": self.store.last_seq(), "more": False, "typing": [],
+                                      "boot": self.boot})
         deadline = time.monotonic() + wait
         while True:
             self._changed.clear()
@@ -237,7 +240,7 @@ class ProfileApi:
         now = time.time()
         typing = [c for c, until in self._typing.items() if until > now]
         return web.json_response({"events": events, "cursor": events[-1]["seq"] if events else cursor,
-                                  "more": len(events) >= 500, "typing": typing})
+                                  "more": len(events) >= 500, "typing": typing, "boot": self.boot})
 
     async def answer_card(self, request: web.Request) -> web.Response:
         """Answer an approval or clarify card with one of its option values (or "other")."""
@@ -274,6 +277,7 @@ class Hub:
         self._runner: Optional[web.AppRunner] = None  # running server
         self.host, self.requested_port = "", 0  # where it listens
         self.tls_problem: Optional[str] = None  # last HTTPS self-check: None = passed (or not run yet)
+        self.boot = secrets.token_hex(6)  # new each time Izmir starts: apps see a restart in every sync answer
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -326,6 +330,7 @@ class Hub:
 
     def add(self, api: ProfileApi) -> None:
         """Start serving a profile."""
+        api.boot = self.boot
         self.profiles[api.profile] = api
 
     def remove(self, api: ProfileApi) -> bool:

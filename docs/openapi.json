@@ -1715,6 +1715,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "boot": {
+            "type": "string",
+            "description": "changes each time Izmir starts (a restart)"
           }
         },
         "required": [
