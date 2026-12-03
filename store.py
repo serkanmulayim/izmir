@@ -95,6 +95,7 @@ def deployment_dir() -> Path:
 HOME_ENV = "IZMIR_HOME_CHANNEL"  # per profile .env: the home chat's id (Hermes reads it for cron and `hermes send`)
 HOME_NAME_ENV = "IZMIR_HOME_CHANNEL_NAME"  # per profile .env: the home chat's title when it is created
 DEFAULT_HOME_NAME = "Hermes updates"  # title when IZMIR_HOME_CHANNEL_NAME is not set
+VOICE_ENV = "IZMIR_VOICE"  # per profile .env: "true" lets apps offer voice messages
 DEPLOYMENT_DB = "deployment.db"  # devices, pairing codes and KEKs
 CHATS_DB = "chats.db"  # one profile's conversations
 

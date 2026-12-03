@@ -4,7 +4,8 @@ Every profile that enables Izmir gets its own adapter; they share one listener (
 port are set once per deployment (``hermes izmir setup``; plugin-data/izmir/config.json in the main home).
 Per profile .env: IZMIR_ENABLED (true enables the platform), IZMIR_NAME (profile name shown in the app),
 IZMIR_ALLOWED_USERS (``owner``: every paired device acts as the profile's owner), IZMIR_HOME_CHANNEL (the home
-chat's id: cron ``deliver: izmir`` and ``hermes send --to izmir`` go there), IZMIR_HOME_CHANNEL_NAME (its title).
+chat's id: cron ``deliver: izmir`` and ``hermes send --to izmir`` go there), IZMIR_HOME_CHANNEL_NAME (its title),
+IZMIR_VOICE (``true``: apps may offer voice messages, when Hermes's speech-to-text is not turned off).
 Spec: docs/chapters/api.md and docs/chapters/encryption-and-pairing-protocol.md.
 """
 
@@ -32,7 +33,7 @@ try:  # aiohttp comes with Hermes's [messaging] extra; without it the CLI still 
 except ImportError:
     Hub = ProfileApi = None  # checked by check_requirements()
 from . import crypto
-from .store import (CHATS_DB, DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, Store, data_dir, devices_store,
+from .store import (CHATS_DB, DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, VOICE_ENV, Store, data_dir, devices_store,
                     load_shared_config, profile_id)
 
 logger = logging.getLogger(__name__)
@@ -162,6 +163,19 @@ def file_body(store: Store, chat_id: str, path: str, caption: Optional[str], voi
     return body
 
 
+def voice_on() -> bool:
+    """Apps may offer voice messages: IZMIR_VOICE is on and Hermes's speech-to-text (``stt.enabled``) is not off.
+    The models themselves are set in Hermes (``stt.provider``, ``tts.provider``)."""
+    if (get_scoped_secret(VOICE_ENV, "") or "").strip().lower() not in ("1", "true", "yes"):
+        return False
+    try:
+        from hermes_cli.config import load_config
+        stt = (load_config() or {}).get("stt") or {}
+    except Exception:
+        return True  # unreadable config: Hermes's own default (speech-to-text on)
+    return str(stt.get("enabled", True)).strip().lower() not in ("false", "0", "no", "off")
+
+
 def server_name() -> str:
     """Profile name shown in the app: IZMIR_NAME, else the profile id ("Hermes" for the main profile)."""
     name = (get_scoped_secret("IZMIR_NAME", "") or "").strip()
@@ -196,6 +210,7 @@ class IzmirAdapter(BasePlatformAdapter):
         self._profile = profile_id()  # this profile's id in URLs
         self._name = server_name()  # shown in the app
         self._home = home_chat()  # (home chat id, title), read while the profile scope is active
+        self._voice = voice_on()  # apps may offer voice messages for this profile
         self._store: Optional[Store] = None  # this profile's database while connected
         self._keys: Optional[Store] = None  # the deployment database (its Keyring encrypts this profile's data)
         self._server: Optional[ProfileApi] = None  # this profile's API while connected
@@ -221,7 +236,7 @@ class IzmirAdapter(BasePlatformAdapter):
         self._keys = devices_store()
         self._store = Store(self._data / CHATS_DB, keyring=self._keys.keyring)
         self._server = ProfileApi(self._profile, self._store, self._name, self._schedule_delivery, _command_list,
-                                  self._answer_card_in_scope, self._delete_sessions_in_scope)
+                                  self._answer_card_in_scope, self._delete_sessions_in_scope, voice=self._voice)
         async with _hub_lock():
             hub = shared_hub()
             if hub is not None and getattr(hub, "version", None) != HUB_VERSION:

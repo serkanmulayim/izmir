@@ -6,7 +6,8 @@
 - [2. Setup](#2-setup)
 - [3. Pairing](#3-pairing)
 - [4. Home chat](#4-home-chat)
-- [5. Removing Izmir](#5-removing-izmir)
+- [5. Voice messages](#5-voice-messages)
+- [6. Removing Izmir](#6-removing-izmir)
 
 ## 1. Commands
 
@@ -23,11 +24,12 @@ hermes izmir devices                           # paired phones
 hermes izmir revoke <id>                       # lock a phone out now; also starts a new encryption key
 hermes izmir passphrase [--remove]             # set, change or remove the pairing passphrase
 hermes izmir home [on|off] [--name <title>]    # the home chat for cron results and `hermes send` (section 4)
+hermes izmir voice [on|off]                    # let the app send voice messages (section 5)
 hermes izmir rotate-keys                       # new encryption key for new messages
 hermes izmir disable <profile>                 # stop serving one profile
 hermes plugins update izmir                    # update for every profile, then: hermes gateway restart
 
-# remove (section 5)
+# remove (section 6)
 hermes izmir disable [<profile>]               # each served profile, then: hermes gateway restart
 hermes izmir purge                             # delete Izmir's data for every profile
 hermes plugins remove izmir
@@ -40,7 +42,8 @@ hermes plugins remove izmir
 ## 2. Setup
 
 `hermes izmir setup` asks for the **route**, the **address** your phone dials (it goes into the pairing QR), an
-optional **pairing passphrase**, the **profiles** to serve, and the [home chat](#4-home-chat). Find how your phone reaches Hermes:
+optional **pairing passphrase**, the **profiles** to serve, the [home chat](#4-home-chat) and
+[voice messages](#5-voice-messages). Find how your phone reaches Hermes:
 
 | How the phone reaches Hermes | Route | Address | Also needed |
 |---|---|---|---|
@@ -85,7 +88,14 @@ They arrive in one chat per profile, "Hermes updates" (`--name` changes the titl
 rename it in the app). If you delete it, the next message creates it again. `/sethome` in another chat makes that
 chat the home chat instead. `hermes izmir home off` stops both. Restart the gateway after turning it on or off.
 
-## 5. Removing Izmir
+## 5. Voice messages
+
+With voice messages on (a setup question, or `hermes izmir voice on`), apps offer a record button for that profile.
+Hermes transcribes the recording with its own speech-to-text and answers in text. The models are Hermes settings
+(`stt.provider`, and `tts.provider` for spoken output): Hermes's local engines, a local server, or a cloud provider.
+Apps do not offer the button while `stt.enabled` is false in Hermes. Restart the gateway after a change.
+
+## 6. Removing Izmir
 
 `hermes plugins remove izmir` deletes Izmir's code only; its data (paired devices, keys, chats) stays in
 `plugin-data`, so a reinstall keeps every phone paired. To remove everything:

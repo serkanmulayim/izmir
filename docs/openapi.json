@@ -1425,6 +1425,9 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "voice": {
+                  "type": "boolean"
                 }
               },
               "required": [

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import crypto, qr
-from .store import (DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, PAIR_CODE_TTL_S, Store, deployment_dir, devices_store,
+from .store import (DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, VOICE_ENV, PAIR_CODE_TTL_S, Store, deployment_dir, devices_store,
                     load_passphrase, load_shared_config, profile_id, save_passphrase, save_shared_config)
 
 DEFAULT_PORT = 8790  # same default as the adapter
@@ -74,6 +74,9 @@ def setup(parser: argparse.ArgumentParser) -> None:
                                     "`hermes send --to izmir` arrive there")
     h.add_argument("state", nargs="?", choices=("on", "off"), help="Turn it on or off (leave out to show it)")
     h.add_argument("--name", default=None, help=f'Its title when it is created (default "{DEFAULT_HOME_NAME}")')
+    v = sub.add_parser("voice", help="Let apps offer voice messages for this profile (the models are set in Hermes: "
+                                     "stt.provider, tts.provider)")
+    v.add_argument("state", nargs="?", choices=("on", "off"), help="Turn it on or off (leave out to show it)")
     sub.add_parser("devices", help="List paired devices")
     r = sub.add_parser("revoke", help="Revoke a paired device (also starts a new encryption key)")
     r.add_argument("device_id", help="Device id or its first characters (see the devices command)")
@@ -300,6 +303,19 @@ def set_home(state: Optional[str], name: Optional[str] = None) -> None:
         values[HOME_NAME_ENV] = " ".join(name.split())
     if values:
         save_env_values(**values)
+
+
+def voice_set() -> bool:
+    """Whether this profile lets apps offer voice messages (IZMIR_VOICE)."""
+    from hermes_cli.config import get_env_value
+    return (get_env_value(VOICE_ENV) or "").strip().lower() in ("1", "true", "yes")
+
+
+def voice_line() -> str:
+    """Status of voice messages for `status` and `voice`."""
+    if not voice_set():
+        return f"off (turn on: {_cmd()} voice on)"
+    return "on: apps record voice messages; Hermes transcribes them with its speech-to-text (stt.provider)"
 
 
 def home_line() -> str:
@@ -578,6 +594,15 @@ def interactive_setup_all() -> None:
             else:
                 _run_hermes(name, "izmir", "home", state)
         print(f"  ✓ Home chat {state}.")
+        print("\nVoice messages: the app records them and Hermes transcribes them (models: stt.provider in Hermes).")
+        state = "on" if _prompt("Turn them on for the served profiles? (y/n)", "y" if voice_set() else "n"
+                                ).lower().startswith("y") else "off"
+        for name in served:
+            if name == profile_id():
+                save_env_values(**{VOICE_ENV: "true" if state == "on" else "false"})
+            else:
+                _run_hermes(name, "izmir", "voice", state)
+        print(f"  ✓ Voice messages {state}.")
     print("\nDone. Restart the gateway: hermes gateway restart")
     print(f"Then pair your phone: {_cmd()} pair")
 
@@ -634,6 +659,7 @@ def handle(args: argparse.Namespace) -> None:
                 print("HTTPS self-check: " + https_check_line(shared))
             print("Passphrase:       " + ("set" if load_passphrase() else f"none (add one: {_cmd()} passphrase)"))
             print("Home chat:        " + home_line())
+            print("Voice messages:   " + voice_line())
             print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")
             if messaging_missing():
                 print(MESSAGING_HINT)
@@ -643,6 +669,13 @@ def handle(args: argparse.Namespace) -> None:
             set_home(args.state, args.name)
             print("Restart the gateway to apply: hermes gateway restart")
         print("Home chat: " + home_line())
+        return
+    if args.izmir_cmd == "voice":
+        if args.state:
+            from hermes_cli.gateway_setup_wizard import save_env_values
+            save_env_values(**{VOICE_ENV: "true" if args.state == "on" else "false"})
+            print("Restart the gateway to apply: hermes gateway restart")
+        print("Voice messages: " + voice_line())
         return
     if args.izmir_cmd == "passphrase":
         if getattr(args, "remove", False):

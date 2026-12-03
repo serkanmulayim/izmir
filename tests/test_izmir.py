@@ -372,7 +372,7 @@ def test_pairing_passphrase(env, monkeypatch, capsys):
     for answer, hidden, expect in (("y", (secret, secret), True), ("", (), True),
                                    ("c", ("another long one", "another long one"), True), ("r", (), False)):
         before = store.load_passphrase()
-        feed = iter(["1", "my-hermes:8790", answer, "", ""])  # …, profiles, home chat (kept)
+        feed = iter(["1", "my-hermes:8790", answer, "", "", ""])  # …, profiles, home chat, voice (kept)
         monkeypatch.setattr("builtins.input", lambda q: next(feed))
         monkeypatch.setattr(cli, "this_machine", lambda host: ["100.101.1.2"])
         typed(*hidden)
@@ -498,6 +498,40 @@ def test_approval_and_clarify_cards(env, monkeypatch, capsys):
             clarify_gateway.clear_session(session)
 
     asyncio.run(flow())
+
+
+def test_voice_messages_switch(env, monkeypatch, capsys):
+    """`hermes izmir voice on` lets apps offer voice messages: /v1/profiles says so unless Hermes's speech-to-text
+    is turned off."""
+    registry, manager, tmp_path = env
+    import hermes_cli.gateway_setup_wizard as wizard
+    saved: dict = {}
+    monkeypatch.setattr(wizard, "save_env_values", lambda **v: saved.update(v))
+    _cli(manager, izmir_cmd="voice", state="on")
+    assert saved == {"IZMIR_VOICE": "true"}
+    monkeypatch.setenv("IZMIR_VOICE", "true")
+    _cli(manager, izmir_cmd="status")
+    assert "Voice messages:   on" in capsys.readouterr().out
+    config = tmp_path / "home" / "config.yaml"
+
+    async def profiles() -> list:
+        """The profile list a paired app reads from a fresh adapter."""
+        adapter = _adapter(registry, monkeypatch, [])
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                await _paired(http, adapter, _pair_code(manager, capsys))
+                r = await http.get("/v1/profiles")
+                return r.json()["profiles"]
+        finally:
+            await adapter.disconnect()
+
+    assert [p["voice"] for p in asyncio.run(profiles())] == [True]
+    config.write_text(config.read_text() + "stt:\n  enabled: false\n")  # speech-to-text turned off in Hermes
+    assert [p["voice"] for p in asyncio.run(profiles())] == [False]
+    monkeypatch.setenv("IZMIR_VOICE", "false")
+    _cli(manager, izmir_cmd="voice", state="off")
+    assert saved == {"IZMIR_VOICE": "false"}
 
 
 def test_slash_command_pickers(env, monkeypatch, capsys):
@@ -1359,12 +1393,12 @@ def test_https_proxy_route(env, monkeypatch, capsys):
         crypto.pairing_text("h:1", "ABCD-EFGH", crypto.public_bytes(ec.generate_private_key(ec.SECP256R1())), b"\0" * 32, 0x04)
     # Interactive re-run: the route is asked again (Enter keeps 3); choosing 1 switches back and warns.
     monkeypatch.setattr(cli, "_profiles", lambda: [("default", True)])
-    answers = iter(["", "", "", "", ""])  # route, address, passphrase (none), profiles, home chat: all kept
+    answers = iter(["", "", "", "", "", ""])  # route, address, passphrase, profiles, home chat, voice: kept
     monkeypatch.setattr("builtins.input", lambda q: next(answers))
     cli.interactive_setup_all()
     assert store.load_shared_config()["tls_proxy"] is True
     monkeypatch.setattr(cli, "this_machine", lambda host: [])  # 192.168.1.30 is another computer (the tunnel)
-    answers = iter(["1", "192.168.1.30:8790", "", "", ""])
+    answers = iter(["1", "192.168.1.30:8790", "", "", "", ""])
     cli.interactive_setup_all()
     out = capsys.readouterr().out
     assert "must pair again" in out
@@ -1386,7 +1420,7 @@ def test_setup_routes(env, monkeypatch, capsys):
 
     def run(*answers):
         """Interactive setup with these answers; returns what it printed and the saved settings."""
-        feed = iter(answers[:-1] + ("",) + answers[-1:] + ("",))  # Enter at passphrase (none) and home chat (kept)
+        feed = iter(answers[:-1] + ("",) + answers[-1:] + ("", ""))  # Enter at passphrase, home chat, voice
         monkeypatch.setattr("builtins.input", lambda q: next(feed))
         cli.interactive_setup_all()
         return capsys.readouterr().out, store.load_shared_config()

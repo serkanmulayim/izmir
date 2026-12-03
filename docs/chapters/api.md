@@ -37,7 +37,7 @@ a paired app signs `health` instead.
 | `GET /v1/health` | no | – | `{server:"izmir", version, protocol:{min, max, deprecated}}` |
 | `POST /v1/pair` | no | `{epk, box}` ([pairing](encryption-and-pairing-protocol.md#4-pairing)) | `{epk, box}` |
 | `GET /v1/keys` | yes | – | `{current, epk, keys:[{id, key}]}` ([key delivery](encryption-and-pairing-protocol.md#5-key-delivery)) |
-| `GET /v1/profiles` | yes | – | `{profiles:[{id, name}]}` |
+| `GET /v1/profiles` | yes | – | `{profiles:[{id, name, voice}]}`: `voice` true when the app may offer voice messages ([setup](setup.md#5-voice-messages)) |
 | `GET /v1/p/{p}/commands` | yes | – | `{commands:[{name, description, args}]}` |
 | `GET /v1/p/{p}/conversations` | yes | `?before=<id>&limit=<1-200>` | `{conversations, more}`: by last activity, newest first |
 | `GET /v1/p/{p}/conversations/{id}/messages` | yes | `?before=<message id>&limit=<1-200>` | `{messages, more}`: newest first |

@@ -20,6 +20,7 @@ flowchart LR
 - One listener per Hermes, shared by every served profile; each profile keeps its own chats.
 - Sync with no loss while offline, delivery status, typing, approval and question cards, files both ways.
 - A home chat for cron results (`deliver: izmir`) and `hermes send --to izmir`.
+- Voice messages, transcribed by Hermes's own speech-to-text; slash-command pickers (`/model`, `/reasoning`) as cards.
 
 **Status:** early development.
 

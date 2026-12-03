@@ -75,4 +75,8 @@ trustworthy) sees the plain content Hermes gives it and can shape Hermes's answe
 the content between your app and Hermes; what a model reads and does is decided by Hermes and its configuration
 (which models and providers it uses, and command approvals, which Izmir shows as cards).
 
+How Hermes is sandboxed: what its tools may do on the machine (run commands, read and write files, reach the
+network) is set by Hermes's own configuration, such as its terminal environment and approvals. Izmir runs inside
+the Hermes gateway with the same rights as Hermes and adds no isolation of its own.
+
 [← Docs index](../index.md)

@@ -76,10 +76,11 @@ class ProfileApi:
     def __init__(self, profile: str, store: Store, name: str, on_message: Callable[[dict[str, Any]], Awaitable[None]],
                  commands: Callable[[], list[dict[str, str]]],
                  on_card: Callable[[str, str], Awaitable[tuple[int, str]]],
-                 on_deleted: Callable[[str], Awaitable[bool]]) -> None:
+                 on_deleted: Callable[[str], Awaitable[bool]], voice: bool = False) -> None:
         self.profile = profile  # profile id used in URLs ("default" for the main profile)
         self.store = store  # this profile's database
         self.name = name  # shown in the app
+        self.voice = voice  # the app may offer voice messages (IZMIR_VOICE on, Hermes's speech-to-text not off)
         self._on_message = on_message  # hands a new user message to the adapter (runs in the profile's scope)
         self._commands = commands  # slash commands for the app's autocomplete
         self._on_card = on_card  # answers a card: (message id, value) → (HTTP status, error text or "")
@@ -108,7 +109,7 @@ class ProfileApi:
 
     def summary(self) -> dict[str, Any]:
         """Row for GET /v1/profiles."""
-        return {"id": self.profile, "name": self.name}
+        return {"id": self.profile, "name": self.name, "voice": self.voice}
 
     # -- handlers (called by the hub after authentication) ---------------------------------
 
