@@ -8,8 +8,8 @@ Tailscale's tunnel, HTTPS, and Izmir's end-to-end encryption.
 
 1. Create a Tailscale account. Install the Tailscale app on the phone, sign in, and turn the VPN on.
 2. Install Tailscale where Hermes runs (inside the VM, if there is one), and sign in to the same account:
-   - Linux, as an administrator: `curl -fsSL https://tailscale.com/install.sh | sh`, then
-     `tailscale up --hostname=my-hermes`, and open the login link it prints.
+   - Linux: install it as [tailscale.com/download/linux](https://tailscale.com/download/linux) shows, then, as an
+     administrator, `tailscale up --hostname=my-hermes`, and open the login link it prints.
    - macOS or Windows: install the app from [tailscale.com/download](https://tailscale.com/download).
 3. On the same machine, as an administrator:
 

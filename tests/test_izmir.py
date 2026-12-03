@@ -1464,14 +1464,12 @@ def test_setup_routes(env, monkeypatch, capsys):
     assert "public certificate authorities" in out and "must pair again" in out and "originServerName" in out
 
 
-def test_address_helpers_on_this_machine():
+def test_address_helpers_on_this_machine(env):
     """The real checks behind the address note: what belongs to this machine, and its LAN IP."""
-    source = (Path(__file__).resolve().parents[1] / "cli.py").read_text()
-    namespace: dict = {}
-    # Only the helpers (they use the standard library), not the plugin's relative imports.
-    helpers = source[source.index("def in_container()"):source.index("def print_route_help(")]
-    exec("import ipaddress, socket\nfrom pathlib import Path\nfrom typing import Optional\n"
-         "TAILNET = ipaddress.ip_network('100.64.0.0/10')\n" + helpers, namespace)
+    _, manager, _ = env
+    from importlib import import_module
+    package = manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0]
+    namespace = vars(import_module(f"{package}.cli"))  # the plugin's own cli module, as Hermes loaded it
     assert namespace["this_machine"]("127.0.0.1") == ["127.0.0.1"]
     assert namespace["this_machine"]("192.0.2.1") == []  # a documentation address: never a machine's own
     assert namespace["this_machine"]("no-such-host.invalid") is None
@@ -1480,6 +1478,25 @@ def test_address_helpers_on_this_machine():
     assert namespace["address_warning"]("3", "izmir.example.com:443") is None
     assert namespace["in_container"]() is False  # tests run on the host
     assert namespace["address_warning"]("2", "192.0.2.1:8790").startswith("192.0.2.1 is not this machine's")
+
+
+def test_hermes_plugin_scan_allows_install(tmp_path):
+    """Hermes scans a community plugin on install and update; a HIGH finding (e.g. `curl … | sh` in a doc) blocks
+    it. Izmir's published files must scan as safe."""
+    import shutil
+    import subprocess
+    try:
+        from hermes_cli.plugins_install_scan import scan_plugin, should_allow_plugin_install
+    except ImportError:
+        pytest.skip("this Hermes has no plugin install scan")
+    listed = subprocess.run(["git", "-C", str(PLUGIN_DIR), "ls-files", "-z"], capture_output=True, check=True)
+    for name in filter(None, listed.stdout.decode().split("\0")):  # what `hermes plugins install` fetches
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(PLUGIN_DIR / name, tmp_path / name)
+    result = scan_plugin(tmp_path, source="https://github.com/serkanmulayim/izmir.git")
+    blocking = [(f.severity, f.file, f.line) for f in result.findings if f.severity in ("high", "critical")]
+    assert result.verdict == "safe" and not blocking, blocking
+    assert should_allow_plugin_install(result, force=False)[0] is True
 
 
 def test_crypto_vectors():
