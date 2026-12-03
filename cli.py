@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import crypto, qr
-from .store import (DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, VOICE_ENV, PAIR_CODE_TTL_S, stt_ready, Store, deployment_dir, devices_store,
+from .store import (DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, VOICE_ENV, PAIR_CODE_TTL_S, stt_ready, Store, deployment_dir, devices_store, relock_all,
                     load_passphrase, load_shared_config, profile_id, save_passphrase, save_shared_config)
 
 DEFAULT_PORT = 8790  # same default as the adapter
@@ -82,7 +82,7 @@ def setup(parser: argparse.ArgumentParser) -> None:
     sub.add_parser("devices", help="List paired devices")
     r = sub.add_parser("revoke", help="Revoke a paired device (also starts a new encryption key)")
     r.add_argument("device_id", help="Device id or its first characters (see the devices command)")
-    sub.add_parser("rotate-keys", help="Start a new encryption key for new messages (old ones stay readable)")
+    sub.add_parser("rotate-keys", help="Start a new encryption key and lock stored messages again with it")
     pg = sub.add_parser("purge", help="Delete Izmir's data for every profile: paired devices, keys, chats (asks "
                                       "twice; disable every profile first)")
     pg.add_argument("--dry-run", action="store_true", help="Show what would be deleted, change nothing")
@@ -345,6 +345,24 @@ def home_line() -> str:
     from hermes_cli.config import get_env_value
     name = (get_env_value(HOME_NAME_ENV) or "").strip() or DEFAULT_HOME_NAME
     return f'on, "{name}": cron `deliver: izmir` and `hermes send --to izmir "…"` arrive there'
+
+
+def relock_report(store: Store) -> str:
+    """Lock stored messages and titles again with the newest key, retire unused old keys, and say what happened."""
+    try:
+        done = relock_all(store)
+    except Exception as exc:  # e.g. a profile's database is locked: nothing is lost, old keys are kept
+        return (f"Stored messages could not all be locked again with the new key ({exc}); the old keys are kept and "
+                f"everything stays readable. It is tried again when the gateway starts.")
+    text = f"{done['relocked']} stored item(s) were locked again with the new key."
+    if done["kept"]:
+        text += (f"\n{done['kept']} old key(s) are still handed out to paired devices: " + (
+            f"{done['unreadable']} stored item(s) could not be opened." if done["unreadable"]
+            else "this system has no file locks, or items are still locked with them."))
+    else:
+        text += ("\nOld keys are no longer handed out to devices. They are kept on this machine (never deleted), so "
+                 f"older backups still open. Retired keys kept: {len(store.keyring.retired())}.")
+    return text
 
 
 def _profiles() -> list[tuple[str, bool]]:
@@ -720,10 +738,13 @@ def handle(args: argparse.Namespace) -> None:
                 print(f"  {d['id'][:12]}  {d['name']:<24}  {'post-quantum' if d['pq'] else 'P-256':<12}  {state}")
         elif args.izmir_cmd == "revoke":
             count = store.revoke_device(args.device_id)
-            print(f"Revoked {count} device(s); new messages use a new key." if count
+            print(f"Revoked {count} device(s); a new encryption key was started." if count
                   else "No active device with that id.")
+            if count:
+                print(relock_report(store))
         elif args.izmir_cmd == "rotate-keys":
             store.keyring.rotate()
-            print("New encryption key started. Paired apps fetch it automatically; older messages stay readable.")
+            print("New encryption key started. Paired apps fetch it automatically.")
+            print(relock_report(store))
     finally:
         store.close()

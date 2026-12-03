@@ -532,15 +532,15 @@ def pq_response_string(nonce: str, status: int, body: bytes) -> str:
 
 _KEYS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS keks (
-    id TEXT PRIMARY KEY, wrapped BLOB NOT NULL, created REAL NOT NULL);
+    id TEXT PRIMARY KEY, wrapped BLOB NOT NULL, created REAL NOT NULL, retired REAL);
 """
 
 
 class Keyring:
     """The deployment's server keys: master key (file), static pairing key (file) and the KEKs (in the DB).
 
-    The master key wraps every KEK and every device key. The newest KEK encrypts new items; older ones stay
-    to read history.
+    The master key wraps every KEK and every device key. The newest KEK encrypts new items; an older one is handed
+    out only while a stored item is still locked with it, then it is retired (kept, never deleted).
     """
 
     def __init__(self, folder: Path, db: sqlite3.Connection, lock: threading.Lock) -> None:
@@ -548,6 +548,11 @@ class Keyring:
         self._db = db  # deployment database (shared with the device store)
         self._lock = lock  # the device store's write lock
         self._db.executescript(_KEYS_SCHEMA)
+        if "retired" not in {r[1] for r in self._db.execute("PRAGMA table_info(keks)")}:  # a table from before
+            try:
+                self._db.execute("ALTER TABLE keks ADD COLUMN retired REAL")
+            except sqlite3.OperationalError:  # another process (gateway or CLI) added it at the same moment
+                pass
         self._master = self._secret_file("master.key", lambda: new_key())  # wraps KEKs and device keys
         pem = self._secret_file("server_key.pem", lambda: ec.generate_private_key(ec.SECP256R1()).private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
@@ -651,7 +656,8 @@ class Keyring:
         return unseal(self._master, blob, aad)
 
     def rotate(self) -> str:
-        """Start a new KEK for new items; returns its id. Old KEKs stay for history."""
+        """Start a new KEK for new items; returns its id. Old KEKs are handed out until nothing is locked with
+        them (``store.relock_all`` locks stored items again and retires them)."""
         kek_id, kek = secrets.token_hex(8), new_key()
         with self._lock:
             self._db.execute("INSERT INTO keks (id, wrapped, created) VALUES (?, ?, ?)",
@@ -659,8 +665,30 @@ class Keyring:
         self._cache[kek_id] = kek
         return kek_id
 
+    @property
+    def folder(self) -> Path:
+        """The deployment folder (the KEK lock file lives there)."""
+        return self._folder
+
+    def retire(self, kek_id: str) -> bool:
+        """Stop handing a KEK out; never the current one. The caller has proved that nothing is locked with it
+        (see ``store.relock_all``). It is never deleted: it stays in the table, marked as retired, so a
+        ``chats.db`` from before the rotation (a backup) still opens, and so does a message that a device which
+        has not fetched the new KEK yet still seals with it. Returns True if it was handed out until now."""
+        with self._lock:
+            current = self.current()
+            if current is None or current[0] == kek_id:
+                return False
+            done = self._db.execute("UPDATE keks SET retired = ? WHERE id = ? AND retired IS NULL",
+                                    (time.time(), kek_id)).rowcount
+        return bool(done)
+
+    def retired(self) -> list[str]:
+        """Ids of the retired KEKs: kept on this machine, no longer handed out to devices."""
+        return [r[0] for r in self._db.execute("SELECT id FROM keks WHERE retired IS NOT NULL ORDER BY created, rowid")]
+
     def get(self, kek_id: str) -> Optional[bytes]:
-        """A KEK by id, or None."""
+        """A KEK by id (also a retired one), or None."""
         if kek_id in self._cache:
             return self._cache[kek_id]
         row = self._db.execute("SELECT wrapped FROM keks WHERE id = ?", (kek_id,)).fetchone()
@@ -675,5 +703,5 @@ class Keyring:
         return (row[0], self.get(row[0])) if row else None
 
     def ids(self) -> list[str]:
-        """All KEK ids, oldest first."""
-        return [r[0] for r in self._db.execute("SELECT id FROM keks ORDER BY created, rowid")]
+        """Ids of the KEKs handed out to devices (not the retired ones), oldest first."""
+        return [r[0] for r in self._db.execute("SELECT id FROM keks WHERE retired IS NULL ORDER BY created, rowid")]

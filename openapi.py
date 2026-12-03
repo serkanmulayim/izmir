@@ -30,7 +30,7 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/v1/pq-keys", "pq_keys", False, "Izmir's post-quantum public keys (the app checks them against "
           "the fingerprint in the QR); 404 when this Izmir's Python lacks the algorithms", None, "PqKeys", (403, 404)),
     Route("GET", "/v1/profiles", "list_profiles", True, "Profiles this Hermes serves", None, "Profiles"),
-    Route("GET", "/v1/keys", "keys", True, "Every KEK, locked to this device's agreement key", None, "Keys"),
+    Route("GET", "/v1/keys", "keys", True, "Every KEK Izmir hands out (older ones are retired after a rotation), locked to this device's agreement key", None, "Keys"),
     Route("PATCH", "/v1/p/{profile}", "rename_profile", True, "Rename a profile for every device", "ProfileRename",
           "ProfileResponse", (400, 404)),
     Route("DELETE", "/v1/p/{profile}", "remove_profile", True,
@@ -124,7 +124,7 @@ SCHEMAS: dict[str, Any] = {
     "RenameRequest": _obj({"title": _ref("Envelope")}),
     "Deleted": _obj({"hermes_session": {"enum": ["deleted", "pending"]}}),
     "Event": _obj({"seq": {"type": "integer"},
-                   "kind": {"type": "string", "description": "message, status, conversation, conversation_deleted; "
+                   "kind": {"type": "string", "description": "message, status, conversation, conversation_deleted, keys, notice; "
                                                              "apps ignore unknown kinds"},
                    "data": {"type": "object"}}),
     "Sync": _obj({"events": {"type": "array", "items": _ref("Event")}, "cursor": {"type": "integer"},

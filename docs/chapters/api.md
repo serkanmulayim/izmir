@@ -38,7 +38,7 @@ what post-quantum mode adds is listed under it.
 | `GET /v1/health` | no | – | `{server:"izmir", version, protocol:{min, max, deprecated}, post_quantum}`: `post_quantum` true when this Izmir pairs capable phones in [post-quantum mode](encryption-and-pairing-protocol.md#the-two-modes) (false: its Python lacks the algorithms) |
 | `GET /v1/pq-keys` | no | – | `{kem, dsa}`: Izmir's ML-KEM-1024 and ML-DSA-87 public keys, base64url; the app checks them against the fingerprint in the QR ([pairing](encryption-and-pairing-protocol.md#steps-in-post-quantum-mode)). `404 pq_unavailable` when this Izmir's Python lacks the algorithms |
 | `POST /v1/pair` | no | `{epk, box}` ([pairing](encryption-and-pairing-protocol.md#4-pairing)) | `{epk, box}` |
-| `GET /v1/keys` | yes | – | `{current, epk, keys:[{id, key}]}` ([key delivery](encryption-and-pairing-protocol.md#5-key-delivery)) |
+| `GET /v1/keys` | yes | – | `{current, epk, keys:[{id, key}]}` ([key delivery](encryption-and-pairing-protocol.md#5-key-delivery)): every KEK Izmir hands out. After a [rotation](encryption-and-pairing-protocol.md#7-key-rotation) older KEKs are no longer listed; the app keeps the ones it has for its cache |
 | `GET /v1/profiles` | yes | – | `{profiles:[{id, name, voice}]}`: `voice` true when the app may offer voice messages ([setup](setup.md#5-voice-messages)) |
 | `PATCH /v1/p/{p}` | yes | `{name}` (1-40 characters) | `{profile:{id, name, voice}}`: renames the profile for every device and saves it (`IZMIR_NAME`); other devices see it at their next profile list |
 | `DELETE /v1/p/{p}` | yes | – | `{removed:<id>}`: stops serving the profile now and after restarts (`IZMIR_ENABLED=false`); its chats stay on the Hermes machine and `hermes -p <profile> izmir setup` serves it again. `409 last_profile` for the only served profile |
@@ -140,6 +140,7 @@ waiting up to `wait` seconds when there are none.
 | `status` | `{message_id, conversation_id, status}` |
 | `conversation` | `{id, title:<envelope>, created, updated}` |
 | `conversation_deleted` | `{id}` |
+| `keys` | `{kek}`: the id of the current KEK, sent once after a [key rotation](encryption-and-pairing-protocol.md#7-key-rotation). An app that does not have this KEK calls `GET /v1/keys` (it already does so for any unknown `kek` id in an answer) |
 | `notice` | `{text, kind, at}`: a Hermes restart or shutdown notice (`kind`: `down` while it stops or restarts, `online` when it is back), for passing status rather than a chat message |
 
 `more: true`: call again with `wait=0`. `cursor=-1` returns no events, only the latest cursor. `typing` lists

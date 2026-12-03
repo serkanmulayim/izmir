@@ -65,7 +65,7 @@ and a 32-byte output. These keys exist in both modes:
 | **Pairing key** | P-256 key pair, long-term | Izmir (`server_key.pem`); its **public** half is `k` in the QR | Authenticates Izmir during pairing; signs every response |
 | **Agreement key** | P-256 key pair, long-term, one per app | The app's hardware key store (e.g. the Android Keystore); Izmir keeps the **public** half | Receives KEKs |
 | **Signing key** | P-256 key pair, long-term, one per app | The app's hardware key store; Izmir keeps the **public** half | Signs every request |
-| **KEK** (key encryption key) | 256-bit random key | Izmir (sealed with the master key) and every paired app | Wraps DEKs. The newest is used for new items; each has a 16-hex-character id |
+| **KEK** (key encryption key) | 256-bit random key | Izmir (sealed with the master key) and every paired app | Wraps DEKs. The newest is used for new items; an older one is retired once nothing is locked with it: kept by Izmir, no longer handed out ([rotation](#7-key-rotation)); each has a 16-hex-character id |
 | **DEK** (data encryption key) | 256-bit random key, one per message or title | Inside each envelope, wrapped with a KEK | Encrypts one message body or title |
 | **File key** | 256-bit random key, one per file | Inside the encrypted message that announces the file | Encrypts one file |
 | **Master key** | 256-bit random key | Only the Hermes machine (`master.key`) | Seals the KEKs stored in `deployment.db` |
@@ -378,29 +378,58 @@ sequenceDiagram
 
 ## 7. Key rotation
 
-- A rotation creates a new KEK; new messages and titles use it. Older KEKs stay, so history remains readable.
-- It happens with `hermes izmir rotate-keys`, and automatically whenever a device is revoked (so the revoked
-  device cannot read anything new).
-- An app learns about it when an envelope names a KEK id it does not have. It then calls `GET /v1/keys` and
-  receives every KEK, locked to its agreement key, or in post-quantum mode to both of its agreement keys
-  ([key delivery](#5-key-delivery)).
+A rotation starts a new KEK: `hermes izmir rotate-keys`, and automatically on `hermes izmir revoke`.
+
+| Step | What happens |
+|---|---|
+| 1. Rotate | A new KEK is created; new messages and titles use it |
+| 2. Re-lock | Every stored message, title and sync-log copy, in every profile, is opened and sealed again with the new KEK |
+| 3. Retire | The old KEK is no longer handed out to devices. Izmir keeps it; no KEK is ever deleted |
+| 4. Apps follow | An app that sees an unknown KEK id calls `GET /v1/keys` and gets the current KEK ([key delivery](#5-key-delivery)) |
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant A as App
     participant I as Izmir
-    Note over I: rotate: new KEK, sealed with the master key
-    I->>A: sync response: message envelope with kek = new id
-    Note over A: unknown kek id
+    Note over I: Rotate: create a new KEK
+    Note over I: Re-lock: seal every stored item again with the new KEK
+    Note over I: Retire the old KEK: keep it, stop handing it out
+    I->>A: Sync: event "keys" and envelopes name the new KEK id
+    Note over A: This KEK id is unknown
     A->>I: GET /v1/keys (signed)
-    Note over I: one-time key pair x<br/>wrap = HKDF(ECDH(x, agreement key), "kek")
-    I->>A: {current, epk, keys:[{id, key}]}
-    Note over A: wrap from ECDH in hardware<br/>KEK → DEK → message
+    Note over I: Lock the current KEK to this device's agreement key
+    I->>A: {current, epk, keys: [{id, key}]}
+    Note over A: Unlock the KEK in hardware, then open the items
 ```
 
-The diagram shows P-256 mode. In post-quantum mode the request and the response carry both signatures, step 4
-also encapsulates to the device's ML-KEM key, and step 5 adds `pq: {ct}`.
+The diagram shows P-256 mode. In post-quantum mode the request and the response carry both signatures, and the
+KEK is also locked to the device's ML-KEM key (`pq: {ct}`).
+
+### Re-locking stored items
+
+**Re-lock**: Izmir opens a stored envelope with its old KEK and seals the same content again with the current
+KEK, in the same [envelope format](#3-encryption). The whole envelope is sealed again (a new DEK), because the
+AAD of the content names the KEK id. A file is not touched: its key is inside the re-locked message body.
+
+**Retired KEK**: a KEK that no stored envelope names any more. It stays in `deployment.db`, sealed with the
+master key, and is not sent to any device.
+
+| Question | Answer |
+|---|---|
+| When does it run? | Right after `rotate-keys` or `revoke`, while the gateway runs. The gateway also runs it at start |
+| What if it stops part-way? | Nothing is lost: each envelope is replaced in one database write, items not reached keep their old KEK, and the next run finishes |
+| When is a KEK retired? | When no envelope in any profile names it. The count is made while a lock file (`keys.lock`) keeps every process from sealing. If an item cannot be opened, its KEK stays handed out and the command says so |
+| Why keep retired KEKs? | A backup of `chats.db` from before a rotation still opens. A device that has not fetched the new KEK yet can still send a message sealed with the old one |
+| How do apps learn of it? | One `keys` [sync event](api.md#4-sync) per profile names the new KEK id. Re-locked items send no event; an app's cache keeps opening with the KEKs the app already has |
+| Do older apps work? | Yes, from Purpie 0.0.1: the envelope format is unchanged |
+
+**Limits.**
+
+- Re-locking takes nothing back. A device that already received an item, or anyone with an older copy of the
+  data, still opens that copy with the old KEK.
+- Every KEK ever used stays on the Hermes machine. Someone who gets Izmir's key files (`master.key` and
+  `deployment.db`) can decrypt any envelope ever made, also from recorded traffic of chats deleted since.
 
 ## 8. Devices
 
@@ -411,6 +440,7 @@ also encapsulates to the device's ML-KEM key, and step 5 adds `pq: {ct}`.
 - All paired apps receive the same KEKs, so each can read every conversation; a newly paired app can fetch any
   of the history ([starting on a new device](api.md#4-sync)).
 - One pairing covers every profile Izmir serves.
-- `hermes izmir devices` lists them; `hermes izmir revoke <id>` locks one out at once and starts a key rotation.
+- `hermes izmir devices` lists them; `hermes izmir revoke <id>` locks one out at once and starts a
+  [key rotation](#7-key-rotation), which also re-locks the stored items.
 
 [← Docs index](../index.md)

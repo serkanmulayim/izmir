@@ -73,7 +73,7 @@ Threats are grouped by where the attacker is. Each row: the threat, the protecti
 | Threat | Protection | Detail |
 |---|---|---|
 | A copy of the app's data | Device keys stay in the phone's hardware key store, so a copy cannot sign requests or unlock new KEKs | [Keys](#3-keys) |
-| A lost phone | `hermes izmir revoke <id>` locks it out at once and starts a new KEK | [Devices](encryption-and-pairing-protocol.md#8-devices) |
+| A lost phone | `hermes izmir revoke <id>` locks it out at once and starts a new KEK; everything stored is sealed again with it, and the KEK the phone holds is no longer handed out. What the phone already received stays readable on it | [Key rotation](encryption-and-pairing-protocol.md#7-key-rotation) |
 
 ### 2.4 Holding a copy of Izmir's folder
 
@@ -145,7 +145,8 @@ Added for [post-quantum mode](encryption-and-pairing-protocol.md#the-two-modes) 
 | Device ML-KEM-1024 key | iOS: Secure Enclave. Android: in the app's data, encrypted by a hardware-held AES key (Android has no ML-KEM) | Second secret of every KEK delivery |
 | Device ML-DSA-87 key | iOS: Secure Enclave. Android: the Keystore where its hardware supports ML-DSA, otherwise stored like the ML-KEM key (the app's Settings says which) | Second signature on every request |
 
-`izmir rotate-keys` starts a new KEK for new messages; apps fetch it by themselves ([key rotation](encryption-and-pairing-protocol.md#7-key-rotation)). Terms: [keys](encryption-and-pairing-protocol.md#2-keys).
+`hermes izmir rotate-keys` starts a new KEK and seals everything stored again with it
+([key rotation](encryption-and-pairing-protocol.md#7-key-rotation)). Terms: [keys](encryption-and-pairing-protocol.md#2-keys).
 
 ## 4. Out of scope
 

@@ -25,7 +25,7 @@ hermes izmir revoke <id>                       # lock a phone out now; also star
 hermes izmir passphrase [--remove]             # set, change or remove the pairing passphrase
 hermes izmir home [on|off] [--name <title>]    # the home chat for cron results and `hermes send` (section 4)
 hermes izmir voice [on|off]                    # let the app send voice messages (section 5)
-hermes izmir rotate-keys                       # new encryption key for new messages
+hermes izmir rotate-keys                       # new encryption key; stored messages are locked again with it
 hermes izmir disable <profile>                 # stop serving one profile
 hermes -p <profile> izmir setup --name <name>  # rename a profile in apps (or long-press it in the app)
 hermes plugins update izmir                    # update for every profile, then: hermes gateway restart

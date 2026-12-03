@@ -2172,3 +2172,192 @@ def test_post_quantum_pairing_modes_cannot_be_mixed(env):
     for caps in ([], q["caps"][:1], q["caps"][::-1], q["caps"] + ["x"]):
         with pytest.raises(c.CryptoError):
             c.unseal(bytes.fromhex(q["resp_key"]), c.b64d(q["resp_box"]), aad(caps))
+
+
+def test_rotation_locks_stored_items_again_and_retires_the_old_key(env, monkeypatch, capsys):
+    """After `rotate-keys` or `revoke`, stored messages, titles and file messages reach devices locked with the
+    current KEK, in both pairing modes; the old KEK is deleted and is of no use for anything delivered later."""
+    registry, manager, tmp_path = env
+    received: list = []
+    adapter = _adapter(registry, monkeypatch, received)
+    crypto = _crypto(adapter)
+    pq_caps = list(crypto.PQ_CAPS)
+
+    async def flow():
+        assert await adapter.connect()
+        base = f"https://127.0.0.1:{adapter.port}"
+        client = lambda: httpx.AsyncClient(base_url=base, timeout=10, verify=False)  # noqa: E731
+        try:
+            async with client() as h1, client() as h2, client() as h3, client() as h4:
+                first = App(h1, crypto, caps=None)  # P-256, paired before the rotation
+                assert (await first.pair(_pair_code(manager, capsys), "first")).status_code == 200
+                first_pq = App(h2, crypto, caps=pq_caps)  # post-quantum, paired before the rotation
+                assert (await first_pq.pair(_pair_code(manager, capsys), "first-pq")).status_code == 200
+                assert first_pq.pq
+                conv, data = uuid.uuid4().hex, os.urandom(70_000)
+                assert (await first.send("default", conv, "before the rotation")).status_code == 200
+                up, file_id, file_key = await first.upload("default", conv, data)
+                assert up.status_code == 200
+                assert (await first.send_file("default", conv, file_id, file_key, "a.bin", "application/octet-stream",
+                                              len(data))).status_code == 200
+                assert (await first.rename("default", conv, "Old title")).status_code == 200
+                await _wait_for(lambda: len(received) == 2)
+                old_id, old_kek = first.current, first.keks[first.current]
+                page = f"/v1/p/default/conversations/{conv}/messages"
+                before = (await h1.get(page)).json()["messages"]
+                assert {m["enc"]["kek"] for m in before} == {old_id}
+
+                capsys.readouterr()
+                _cli(manager, izmir_cmd="rotate-keys")
+                said = capsys.readouterr().out
+                assert "locked again with the new key" in said and "never deleted" in said, said
+                keyring = adapter._keys.keyring
+                ids = keyring.ids()
+                assert len(ids) == 1 and ids[0] != old_id  # the old KEK is not handed out any more
+                assert adapter._store.kek_ids_in_use() == {ids[0]}
+                # It stays, for one purpose: a device that has not heard of the rotation still sends with it.
+                assert keyring.retired() == [old_id]
+                sent = await first.send("default", conv, "sealed with the old key")
+                assert first.current == old_id and sent.status_code == 200
+                assert sent.json()["message"]["enc"]["kek"] == ids[0]  # stored with the current KEK
+                await _wait_for(lambda: len(received) == 3)
+
+                # Devices paired after the rotation hold only the current KEK and read everything old.
+                for http, caps in ((h3, None), (h4, pq_caps)):
+                    late = App(http, crypto, caps=caps)
+                    assert (await late.pair(_pair_code(manager, capsys), "late")).status_code == 200
+                    assert set(late.keks) == {ids[0]}
+                    events = (await late.sync("default"))["events"]
+                    assert [e["data"]["body"].get("text") for e in events if e["kind"] == "message"
+                            and e["data"]["type"] == "text"] == ["before the rotation", "sealed with the old key"]
+                    assert [e["data"] for e in events if e["kind"] == "keys"] == [{"kek": ids[0]}]  # "fetch the KEKs"
+                    assert [e["data"]["title"] for e in events if e["kind"] == "conversation"][-1] == "Old title"
+                    opened = [late.open_message(m) for m in (await http.get(page)).json()["messages"]]
+                    file_body = next(m["body"] for m in opened if m["type"] == "file")
+                    assert await late.download("default", file_body["file_id"], crypto.b64d(file_body["key"])) == data
+                    keys = (await http.get("/v1/keys")).json()
+                    assert [k["id"] for k in keys["keys"]] == ids and ("pq" in keys) == late.pq
+
+                # Whoever holds only the old KEK (a phone revoked later, say) cannot unlock what is delivered now.
+                after = (await h1.get(page)).json()["messages"]
+                assert {m["enc"]["kek"] for m in after} == {ids[0]}
+                for m in after:
+                    assert m["enc"]["dek"] not in {b["enc"]["dek"] for b in before}  # a new DEK, not the old one
+                    for kek_id in (old_id, ids[0]):
+                        body_aad, dek_aad = crypto.msg_aad(m["conversation_id"], m["id"], m["sender"], m["type"], kek_id)
+                        with pytest.raises(Exception):
+                            crypto.unseal(old_kek, crypto.b64d(m["enc"]["dek"]), dek_aad)
+                    with pytest.raises(crypto.CryptoError):
+                        first.open_message(m)  # this app has not fetched the new KEK yet
+                # Devices paired before fetch the new KEK and go on; they keep the old one for their own cache.
+                for app in (first, first_pq):
+                    await app.refresh_keys()
+                    assert set(app.keks) == {old_id, ids[0]} and app.current == ids[0]
+                    assert "before the rotation" in [app.open_message(m)["body"].get("text") for m in after]
+                    assert app.open_message(before[0])  # an envelope cached before the rotation still opens
+                # Every paired device has the new KEK now. The old one is still kept: no KEK is ever deleted.
+                assert keyring.retired() == [old_id] and keyring.get(old_id) == old_kek
+                assert [k["id"] for k in (await h1.get("/v1/keys")).json()["keys"]] == ids  # and never handed out
+
+                # Revoking a device does the same.
+                capsys.readouterr()
+                _cli(manager, izmir_cmd="revoke", device_id=first_pq.device_id[:8])
+                said = capsys.readouterr().out
+                assert "Revoked 1 device(s)" in said and "no longer handed out" in said, said
+                newest = keyring.ids()
+                assert len(newest) == 1 and newest[0] not in (old_id, ids[0])
+                assert keyring.retired() == [old_id] + ids
+                assert (await h2.get(page)).status_code == 401
+                await first.refresh_keys()
+                assert {first.open_message(m)["enc"]["kek"] for m in (await h1.get(page)).json()["messages"]} == set(newest)
+                assert [c["title"] for c in await first.conversations("default")] == ["Old title"]
+                for http in (h3, h4):
+                    assert [k["id"] for k in (await http.get("/v1/keys")).json()["keys"]] == newest
+                assert keyring.retired() == [old_id] + ids  # still all there after every device fetched
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def test_interrupted_relock_loses_nothing_and_keys_are_retired_only_when_unused(env, monkeypatch):
+    """A re-lock that stops part-way leaves every item readable and keeps the old KEK; the next run finishes it.
+    A KEK that any profile's item still names (here: one that cannot be opened) is never deleted."""
+    import sqlite3
+    store_mod = sys.modules[next(m for m in sys.modules if m.endswith("izmir.store"))]
+    home = Path(os.environ["HERMES_HOME"])
+    devices = store_mod.devices_store()
+    main = store_mod.chats_store(devices.keyring)
+    work_dir = home / "profiles" / "work" / "plugin-data" / "izmir"
+    work_dir.mkdir(parents=True)
+    work = store_mod.Store(work_dir / "chats.db", keyring=devices.keyring)
+    try:
+        old_id = devices.keyring.current()[0]
+        for store, count in ((main, 6), (work, 3)):
+            for i in range(count):
+                store.add_message(f"m{i}", "c1", "user", "text", {"text": f"text {i}"}, "sent")
+            store.rename_conversation("c1", "A title")
+        everything = lambda s: ([s.message(f"m{i}")["body"]["text"] for i in range(3)],  # noqa: E731
+                                [s.open_title(c["id"], c["title"]) for c in s.conversations_page()[0]],
+                                [s.plain(e["data"])["body"]["text"] for e in s.events_after(0) if e["kind"] == "message"],
+                                [s.open_title(e["data"]["id"], e["data"]["title"]) for e in s.events_after(0)
+                                 if e["kind"] == "conversation"])
+        plain_before = [everything(main), everything(work)]
+        new_id = devices.keyring.rotate()
+        assert not devices.keyring.retire(new_id)  # the current KEK is never retired
+
+        # The process dies after four items.
+        seal, calls = store_mod.Store._seal_body, []
+
+        def dying(self, *args):
+            """Seal like the real method, then stop for good at the fifth item."""
+            calls.append(1)
+            if len(calls) > 4:
+                raise KeyboardInterrupt("stopped part-way")
+            return seal(self, *args)
+
+        monkeypatch.setattr(store_mod.Store, "_seal_body", dying)
+        with pytest.raises(KeyboardInterrupt):
+            store_mod.relock_all(devices)
+        monkeypatch.setattr(store_mod.Store, "_seal_body", seal)
+        assert devices.keyring.ids() == [old_id, new_id]  # both kept: items of both exist
+        assert main.kek_ids_in_use() == {old_id, new_id} and work.kek_ids_in_use() == {old_id}
+        assert [everything(main), everything(work)] == plain_before
+
+        # One item in the other profile cannot be opened (changed on disk): its KEK must stay.
+        raw = sqlite3.connect(work.path)
+        env_text = raw.execute("SELECT body FROM messages WHERE id = 'm2'").fetchone()[0]
+        broken = json.loads(env_text)
+        broken["ct"] = broken["ct"][:-4] + ("AAAA" if not broken["ct"].endswith("AAAA") else "BBBB")
+        raw.execute("UPDATE messages SET body = ? WHERE id = 'm2'", (json.dumps(broken),))
+        raw.commit()
+        done = store_mod.relock_all(devices)
+        assert done["unreadable"] == 1 and done["retired"] == 0 and done["kept"] == 1, done
+        assert devices.keyring.ids() == [old_id, new_id]
+        assert main.kek_ids_in_use() == {new_id} and work.kek_ids_in_use() == {old_id, new_id}
+        assert everything(main) == plain_before[0]
+
+        # The item is whole again: the next run locks it with the current KEK and the old KEK goes.
+        raw.execute("UPDATE messages SET body = ? WHERE id = 'm2'", (env_text,))
+        raw.commit()
+        raw.close()
+        done = store_mod.relock_all(devices)
+        assert done == {"relocked": 1, "unreadable": 0, "retired": 1, "kept": 0}, done
+        assert devices.keyring.ids() == [new_id] and devices.keyring.retired() == [old_id]  # retired, not deleted
+        for store in (main, work):  # one event tells apps to fetch the KEKs
+            assert [e["data"] for e in store.events_after(0) if e["kind"] == "keys"] == [{"kek": new_id}]
+        assert [everything(main), everything(work)] == plain_before
+        assert store_mod.relock_all(devices) == {"relocked": 0, "unreadable": 0, "retired": 0, "kept": 0}
+        assert devices.keyring.get(old_id) is not None
+        # While KEKs are counted and retired (the key lock held alone), no item can be sealed: a writer waits.
+        import threading
+        writer = threading.Thread(target=lambda: main.add_message("late", "c1", "user", "text", {"text": "late"}, "sent"))
+        with store_mod.KeyUse(devices.keyring.folder).hold(alone=True):
+            writer.start()
+            writer.join(0.5)
+            assert writer.is_alive() and main.message("late") is None
+        writer.join(5)
+        assert main.message("late")["body"]["text"] == "late" and main.kek_ids_in_use() == {new_id}
+    finally:
+        for store in (main, work, devices):
+            store.close()

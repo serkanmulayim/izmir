@@ -8,13 +8,20 @@ Message bodies, titles and files are stored encrypted, exactly as apps receive t
 
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
+
+try:
+    import fcntl  # file locks across processes
+except ImportError:  # a system without them (Windows): KEKs are then never retired
+    fcntl = None
 
 from . import crypto
 
@@ -22,6 +29,7 @@ PAIR_CODE_TTL_S = 300  # a pairing code (and its QR) is valid for 5 minutes
 PAIR_CODE_MAX_ATTEMPTS = 5  # wrong guesses allowed per code before it is burned
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ23456789"  # no 0/O, 1/I/L, U: easy to read and type
 TITLE_LEN = 60  # conversation title = first characters of its first message
+KEY_LOCK_FILE = "keys.lock"  # lock file for sealing and for retiring KEKs (deployment folder; see KeyUse)
 PASSPHRASE_FILE = "passphrase.json"  # pairing passphrase salt and derived key (deployment folder)
 
 # deployment.db: what the whole Hermes shares (the KEKs table is created by crypto.Keyring).
@@ -136,6 +144,80 @@ def chats_store(keyring: "crypto.Keyring") -> "Store":
     return Store(data_dir() / CHATS_DB, keyring=keyring)
 
 
+def profile_databases() -> list[Path]:
+    """Every profile's ``chats.db`` of this deployment that exists: the main profile's, then ``profiles/<name>``."""
+    from hermes_constants import get_hermes_home
+    root = _root_home(get_hermes_home())
+    homes = [root] + sorted(p for p in (root / "profiles").glob("*") if p.is_dir())
+    return [h / "plugin-data" / "izmir" / CHATS_DB for h in homes if (h / "plugin-data" / "izmir" / CHATS_DB).exists()]
+
+
+class KeyUse:
+    """A lock on the deployment's KEKs across processes (gateway, CLI, `hermes send`): whoever seals an item
+    holds it shared from reading the current KEK until the item is written; retiring a KEK needs it alone."""
+
+    def __init__(self, folder: Path) -> None:
+        self._path = folder / KEY_LOCK_FILE  # the lock file (empty)
+        self.works = fcntl is not None  # False where the system has no file locks: KEKs are then never retired
+
+    @contextmanager
+    def hold(self, alone: bool = False) -> Iterator[None]:
+        """Hold the lock (shared, or alone) for the length of the ``with`` block."""
+        if fcntl is None:
+            yield
+            return
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)  # an own handle each time: threads do not share it
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if alone else fcntl.LOCK_SH)
+            yield
+        finally:
+            os.close(fd)  # closing releases the lock
+
+
+def relock_all(devices: "Store") -> dict[str, int]:
+    """Lock every profile's stored items again with the current KEK, then retire each older KEK that nothing
+    is locked with any more: it is then no longer handed out to devices. No KEK is ever deleted. Returns
+    {relocked, unreadable, retired, kept}: ``retired`` = KEKs retired by this run; ``kept`` = older KEKs still
+    handed out because items are locked with them.
+
+    Safe to stop at any point and to run again: each item is replaced in one write, and a KEK is deleted only
+    retired only after a count, made while no process can seal, finds nothing locked with it in any profile.
+    """
+    keyring, out = devices.keyring, {"relocked": 0, "unreadable": 0, "retired": 0, "kept": 0}
+
+    def sweep(held: bool) -> set[str]:
+        """Re-lock each profile's items; returns the KEK ids still named afterwards."""
+        used: set[str] = set()
+        for path in profile_databases():
+            chats = Store(path, keyring=keyring)
+            try:
+                changed, failed = chats.relock(held=held)
+                out["relocked"] += changed
+                out["unreadable"] += failed
+                used |= chats.kek_ids_in_use()
+            finally:
+                chats.close()
+        return used
+
+    sweep(False)  # the long part, while everything keeps running
+    lock = KeyUse(keyring.folder)
+    current = keyring.current()[0]
+    if not lock.works:
+        out["kept"] = len(keyring.ids()) - 1
+        return out
+    with lock.hold(alone=True):  # nobody is sealing now: what the count finds is all there is
+        out["unreadable"] = 0
+        used = sweep(True)
+        for kek_id in keyring.ids():
+            if kek_id == current:
+                continue
+            if kek_id in used or not keyring.retire(kek_id):
+                out["kept"] += 1
+            else:
+                out["retired"] += 1
+    return out
+
+
 def load_shared_config() -> Optional[dict[str, Any]]:
     """The deployment-wide settings {host, port, app_address, tls_proxy}, or None if not set up yet."""
     path = deployment_dir() / "config.json"
@@ -193,6 +275,7 @@ class Store:
         if not deployment:
             self.files_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()  # one writer at a time inside this process
+        self._key_use = KeyUse(keyring.folder) if keyring is not None else None  # held while sealing (chats only)
         self._nonces_swept = 0.0  # when expired request nonces were last deleted
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)  # autocommit
         self._db.row_factory = sqlite3.Row
@@ -345,6 +428,83 @@ class Store:
 
     # -- encryption helpers (the profile database holds only sealed bodies and titles) ----------
 
+    @contextmanager
+    def _sealing(self, held: bool = False) -> Iterator[None]:
+        """The write lock for a change that seals with the current KEK: also holds the deployment's key lock
+        (shared), so the KEK cannot be retired before the item is written. ``held``: the caller holds it alone."""
+        if held:
+            with self._lock:
+                yield
+            return
+        with self._key_use.hold(), self._lock:
+            yield
+
+    def relock(self, held: bool = False) -> tuple[int, int]:
+        """Lock every stored title, message body and their copies in the sync log again with the current KEK:
+        (changed, unreadable). Each item is opened and sealed again (new DEK, same plain content) and replaced
+        in one write, so stopping part-way loses nothing; unreadable items keep their envelope."""
+        changed = failed = 0
+        for table, key, column, kek_path, where, reseal in (
+                ("messages", "id", "body", "$.kek", "1", self._reseal_message),
+                ("conversations", "id", "title", "$.kek", "1", self._reseal_title),
+                ("events", "seq", "data", "$.enc.kek", "kind = 'message'", self._reseal_message_event),
+                ("events", "seq", "data", "$.title.kek", "kind = 'conversation'", self._reseal_title_event)):
+            current = self.keyring.current()[0]
+            keys = [r[0] for r in self._db.execute(
+                f"SELECT {key} FROM {table} WHERE {where} AND json_extract({column}, '{kek_path}') != ?", (current,))]
+            for item in keys:
+                with self._sealing(held):
+                    row = self._db.execute(f"SELECT * FROM {table} WHERE {key} = ?", (item,)).fetchone()
+                    if row is None:
+                        continue
+                    try:
+                        sealed = reseal(row)
+                    except (crypto.CryptoError, ValueError, KeyError, TypeError):
+                        failed += 1
+                        continue
+                    # Only if nobody (another process) changed the item since it was read.
+                    done = self._db.execute(f"UPDATE {table} SET {column} = ? WHERE {key} = ? AND {column} = ?",
+                                            (sealed, item, row[column])).rowcount
+                    changed += done
+        if changed:
+            with self._sealing(held):  # tell apps to fetch the KEKs: one event, naming the current KEK
+                self._db.execute("DELETE FROM events WHERE kind = 'keys'")
+                self._event("keys", {"kek": self.keyring.current()[0]})
+        return changed, failed
+
+    def _reseal_message(self, row: sqlite3.Row) -> str:
+        """A message row's body sealed again with the current KEK (JSON text)."""
+        body = self.open_body(row["conversation_id"], row["id"], row["sender"], row["type"], json.loads(row["body"]))
+        return self._seal_body(row["conversation_id"], row["id"], row["sender"], row["type"], body)
+
+    def _reseal_title(self, row: sqlite3.Row) -> str:
+        """A conversation row's title sealed again with the current KEK (JSON text)."""
+        return self._seal_title(row["id"], self.open_title(row["id"], json.loads(row["title"])))
+
+    def _reseal_message_event(self, row: sqlite3.Row) -> str:
+        """A ``message`` sync event with its body sealed again with the current KEK (JSON text)."""
+        data = json.loads(row["data"])
+        ids = (data["conversation_id"], data["id"], data["sender"], data["type"])
+        data["enc"] = json.loads(self._seal_body(*ids, self.open_body(*ids, data["enc"])))
+        return json.dumps(data)
+
+    def _reseal_title_event(self, row: sqlite3.Row) -> str:
+        """A ``conversation`` sync event with its title sealed again with the current KEK (JSON text)."""
+        data = json.loads(row["data"])
+        data["title"] = json.loads(self._seal_title(data["id"], self.open_title(data["id"], data["title"])))
+        return json.dumps(data)
+
+    def kek_ids_in_use(self) -> set[str]:
+        """The KEK ids named by any stored envelope (titles, message bodies, their copies in the sync log); an
+        envelope without a readable id counts as "?" (so no KEK is retired on its account by mistake)."""
+        found: set[str] = set()
+        for table, column, kek_path, where in (("messages", "body", "$.kek", "1"), ("conversations", "title", "$.kek", "1"),
+                                               ("events", "data", "$.enc.kek", "kind = 'message'"),
+                                               ("events", "data", "$.title.kek", "kind = 'conversation'")):
+            found |= {str(r[0]) if r[0] is not None else "?" for r in self._db.execute(
+                f"SELECT DISTINCT json_extract({column}, '{kek_path}') FROM {table} WHERE {where}")}
+        return found
+
     def _seal_title(self, conversation_id: str, title: str) -> str:
         """A title envelope as stored (JSON text)."""
         kek_id, kek = self.keyring.current()
@@ -397,7 +557,7 @@ class Store:
     def add_message(self, message_id: str, conversation_id: str, sender: str, mtype: str,
                     body: dict[str, Any], status: str) -> tuple[dict[str, Any], bool]:
         """Store a message once (ids are idempotency keys), encrypted; returns (wire message, created_now)."""
-        with self._lock:
+        with self._sealing():
             existing = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
             if existing is not None:
                 return _message_out(existing), False
@@ -426,7 +586,7 @@ class Store:
 
     def update_body(self, message_id: str, body: dict[str, Any]) -> Optional[dict[str, Any]]:
         """Replace a message's body (e.g. a card was answered), re-encrypted, and log the new version for sync."""
-        with self._lock:
+        with self._sealing():
             row = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
             if row is None:
                 return None
@@ -525,7 +685,7 @@ class Store:
     def rename_conversation(self, conversation_id: str, title: str) -> Optional[dict[str, Any]]:
         """Give a conversation a new title (encrypted, logged for sync); None if it does not exist."""
         clean = " ".join(title.split())[:TITLE_LEN]
-        with self._lock:
+        with self._sealing():
             if self._db.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone() is None:
                 return None
             self._db.execute("UPDATE conversations SET title = ? WHERE id = ?",
@@ -547,7 +707,7 @@ class Store:
 
     def ensure_conversation(self, conversation_id: str, title: str) -> None:
         """Create the conversation with ``title`` if it does not exist, also after the user deleted it."""
-        with self._lock:
+        with self._sealing():
             self._db.execute("DELETE FROM deleted WHERE conversation_id = ?", (conversation_id,))
             if self._db.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone() is None:
                 self._touch_conversation(conversation_id, title)
