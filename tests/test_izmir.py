@@ -2258,6 +2258,8 @@ def test_rotation_locks_stored_items_again_and_retires_the_old_key(env, monkeypa
                 # Every paired device has the new KEK now. The old one is still kept: no KEK is ever deleted.
                 assert keyring.retired() == [old_id] and keyring.get(old_id) == old_kek
                 assert [k["id"] for k in (await h1.get("/v1/keys")).json()["keys"]] == ids  # and never handed out
+                _cli(manager, izmir_cmd="status")
+                assert "1 handed out to paired devices; 1 retired key(s) kept" in capsys.readouterr().out
 
                 # Revoking a device does the same.
                 capsys.readouterr()
@@ -2303,6 +2305,10 @@ def test_interrupted_relock_loses_nothing_and_keys_are_retired_only_when_unused(
                                 [s.open_title(e["data"]["id"], e["data"]["title"]) for e in s.events_after(0)
                                  if e["kind"] == "conversation"])
         plain_before = [everything(main), everything(work)]
+        import shutil
+        main._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        backup = home / "backup-chats.db"  # a backup of chats.db from before the rotation
+        shutil.copy(main.path, backup)
         new_id = devices.keyring.rotate()
         assert not devices.keyring.retire(new_id)  # the current KEK is never retired
 
@@ -2349,6 +2355,16 @@ def test_interrupted_relock_loses_nothing_and_keys_are_retired_only_when_unused(
         assert [everything(main), everything(work)] == plain_before
         assert store_mod.relock_all(devices) == {"relocked": 0, "unreadable": 0, "retired": 0, "kept": 0}
         assert devices.keyring.get(old_id) is not None
+        # The backup from before the rotation still opens with the current deployment.db, and a re-lock of it works.
+        (home / "restored").mkdir()
+        shutil.copy(backup, home / "restored" / "chats.db")
+        restored = store_mod.Store(home / "restored" / "chats.db", keyring=devices.keyring)
+        try:
+            assert restored.kek_ids_in_use() == {old_id} and everything(restored) == plain_before[0]
+            assert restored.relock() == (20, 0) and restored.kek_ids_in_use() == {new_id}
+            assert everything(restored) == plain_before[0]
+        finally:
+            restored.close()
         # While KEKs are counted and retired (the key lock held alone), no item can be sealed: a writer waits.
         import threading
         writer = threading.Thread(target=lambda: main.add_message("late", "c1", "user", "text", {"text": "late"}, "sent"))

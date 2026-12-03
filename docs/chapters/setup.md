@@ -7,7 +7,8 @@
 - [3. Pairing](#3-pairing)
 - [4. Home chat](#4-home-chat)
 - [5. Voice messages](#5-voice-messages)
-- [6. Removing Izmir](#6-removing-izmir)
+- [6. Backups](#6-backups)
+- [7. Removing Izmir](#7-removing-izmir)
 
 ## 1. Commands
 
@@ -30,7 +31,7 @@ hermes izmir disable <profile>                 # stop serving one profile
 hermes -p <profile> izmir setup --name <name>  # rename a profile in apps (or long-press it in the app)
 hermes plugins update izmir                    # update for every profile, then: hermes gateway restart
 
-# remove (section 6)
+# remove (section 7)
 hermes izmir disable [<profile>]               # each served profile, then: hermes gateway restart
 hermes izmir purge                             # delete Izmir's data for every profile
 hermes plugins remove izmir
@@ -116,7 +117,18 @@ Hermes transcribes the recording with its own speech-to-text and answers in text
 Apps show the button grayed out while Hermes's speech-to-text is not set up (`stt.enabled` false, or no provider
 with what it needs, e.g. its API key); `hermes izmir status` says so. Restart the gateway after a change.
 
-## 6. Removing Izmir
+## 6. Backups
+
+Izmir's data is in `plugin-data/izmir` of the main Hermes home (`deployment.db` with the paired devices and the
+keys, and the key files) and of each profile (`chats.db` and `blobs`). Copy these folders to back up.
+
+- A `chats.db` from any earlier moment opens with the current `deployment.db` and key files, also after
+  `rotate-keys` or `revoke`: old keys are retired, never deleted
+  ([key rotation](encryption-and-pairing-protocol.md#re-locking-stored-items)).
+- The other way round does not work: a `deployment.db` older than a `chats.db` lacks the newer keys.
+- `hermes izmir status` shows how many retired keys are kept.
+
+## 7. Removing Izmir
 
 `hermes plugins remove izmir` deletes Izmir's code only; its data (paired devices, keys, chats) stays in
 `plugin-data`, so a reinstall keeps every phone paired. To remove everything:

@@ -81,6 +81,7 @@ Threats are grouped by where the attacker is. Each row: the threat, the protecti
 |---|---|---|
 | A copy of the databases and files without `master.key` | Content is stored encrypted; KEKs are sealed with the master key; devices are stored as public keys only | [Keys](#3-keys) |
 | A copy of the whole folder, key files included | Only the file permissions (mode 0600) and the machine itself: the keys are in the folder. Hermes also keeps its own plain copy on the same machine | [Where it ends](#1-why-end-to-end-encryption) |
+| The key files, plus recorded traffic or an old copy of the data | Nothing: Izmir keeps every KEK it ever used, so such a copy can be decrypted, also for chats deleted since | [Key rotation](encryption-and-pairing-protocol.md#re-locking-stored-items) |
 
 ### 2.5 On the API
 

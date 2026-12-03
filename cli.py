@@ -242,6 +242,20 @@ def post_quantum_line() -> str:
     return f"not available, every phone pairs with P-256: {PQ_MISSING}"
 
 
+def keys_line() -> str:
+    """The KEKs of this Hermes, for `status`: how many are handed out to devices and how many retired ones are
+    kept (retired keys are never deleted, so a backup from before a rotation still opens)."""
+    if not (deployment_dir() / "deployment.db").exists():
+        return "none yet (created at the first pairing)"
+    store = devices_store()
+    try:
+        handed, retired = len(store.keyring.ids()), len(store.keyring.retired())
+    finally:
+        store.close()
+    return (f"{handed} handed out to paired devices; {retired} retired key(s) kept on this machine "
+            f"(not handed out, never deleted)")
+
+
 def print_pair_code(store: Store) -> str:
     """Create a pairing code, print its QR and pairing text; returns the code."""
     code = store.new_pair_code()
@@ -697,6 +711,7 @@ def handle(args: argparse.Namespace) -> None:
                 print("HTTPS self-check: " + https_check_line(shared))
             print("Passphrase:       " + ("set" if load_passphrase() else f"none (add one: {_cmd()} passphrase)"))
             print("Post-quantum:     " + post_quantum_line())
+            print("Encryption keys:  " + keys_line())
             print("Home chat:        " + home_line())
             print("Voice messages:   " + voice_line())
             print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")

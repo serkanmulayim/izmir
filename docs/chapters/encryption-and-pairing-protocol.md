@@ -423,6 +423,7 @@ master key, and is not sent to any device.
 | Why keep retired KEKs? | A backup of `chats.db` from before a rotation still opens. A device that has not fetched the new KEK yet can still send a message sealed with the old one |
 | How do apps learn of it? | One `keys` [sync event](api.md#4-sync) per profile names the new KEK id. Re-locked items send no event; an app's cache keeps opening with the KEKs the app already has |
 | Do older apps work? | Yes, from Purpie 0.0.1: the envelope format is unchanged |
+| How many are kept? | `hermes izmir status` shows it |
 
 **Limits.**
 
