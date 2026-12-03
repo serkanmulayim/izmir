@@ -526,12 +526,55 @@ def test_voice_messages_switch(env, monkeypatch, capsys):
         finally:
             await adapter.disconnect()
 
+    base = config.read_text()
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    config.write_text(base + "stt:\n  provider: groq\n")  # a provider without its key: not ready
+    assert [p["voice"] for p in asyncio.run(profiles())] == [False]
+    _cli(manager, izmir_cmd="status")
+    assert "speech-to-text is not set up" in capsys.readouterr().out
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")  # now it has what it needs
     assert [p["voice"] for p in asyncio.run(profiles())] == [True]
-    config.write_text(config.read_text() + "stt:\n  enabled: false\n")  # speech-to-text turned off in Hermes
+    config.write_text(base + "stt:\n  enabled: false\n  provider: groq\n")  # speech-to-text turned off in Hermes
     assert [p["voice"] for p in asyncio.run(profiles())] == [False]
     monkeypatch.setenv("IZMIR_VOICE", "false")
     _cli(manager, izmir_cmd="voice", state="off")
     assert saved == {"IZMIR_VOICE": "false"}
+
+
+def test_restart_notices_are_passing_notices(env, monkeypatch, capsys):
+    """Hermes's restart and shutdown notices are not stored as chat messages: apps get one `notice` event each."""
+    registry, manager, _ = env
+    adapter = _adapter(registry, monkeypatch, [])
+    text = _pair_code(manager, capsys)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+                convs = [uuid.uuid4().hex, uuid.uuid4().hex]
+                for conv in convs:  # Hermes sends the notice to every active chat
+                    await app.send("default", conv, "hi")
+                    assert (await adapter.send(conv, "⚠️ Hermes is restarting — your current task will be "
+                                                     "interrupted.")).success
+                assert (await adapter.send(convs[0], "♻️ Gateway online — Hermes is back and ready.")).success
+                assert (await adapter.send(convs[0], "A normal reply")).success
+                events = (await app.sync("default"))["events"]
+                texts = [e["data"]["body"]["text"] for e in events if e["kind"] == "message" and e["data"]["sender"] == "agent"]
+                assert texts == ["A normal reply"]
+                notices = [e["data"]["text"] for e in events if e["kind"] == "notice"]
+                assert notices == ["⚠️ Hermes is restarting — your current task will be interrupted.",
+                                   "♻️ Gateway online — Hermes is back and ready."]  # once each
+                # A second restart soon after: its notices are new ones, not repeats.
+                for notice in ("⚠️ Hermes is restarting — your current task will be interrupted.",
+                               "♻️ Gateway online — Hermes is back and ready."):
+                    assert (await adapter.send(convs[0], notice)).success
+                events = (await app.sync("default"))["events"]
+                assert len([e for e in events if e["kind"] == "notice"]) == 4
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
 
 
 def test_slash_command_pickers(env, monkeypatch, capsys):

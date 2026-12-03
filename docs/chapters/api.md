@@ -124,6 +124,7 @@ waiting up to `wait` seconds when there are none.
 | `status` | `{message_id, conversation_id, status}` |
 | `conversation` | `{id, title:<envelope>, created, updated}` |
 | `conversation_deleted` | `{id}` |
+| `notice` | `{text, at}`: a Hermes restart or shutdown notice, for a passing banner rather than a chat message |
 
 `more: true`: call again with `wait=0`. `cursor=-1` returns no events, only the latest cursor. `typing` lists
 conversations where Hermes is typing. Unknown kinds are ignored. `cursor=0` replays the whole history. Behind an

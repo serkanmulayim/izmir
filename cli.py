@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import crypto, qr
-from .store import (DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, VOICE_ENV, PAIR_CODE_TTL_S, Store, deployment_dir, devices_store,
+from .store import (DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, VOICE_ENV, PAIR_CODE_TTL_S, stt_ready, Store, deployment_dir, devices_store,
                     load_passphrase, load_shared_config, profile_id, save_passphrase, save_shared_config)
 
 DEFAULT_PORT = 8790  # same default as the adapter
@@ -315,6 +315,10 @@ def voice_line() -> str:
     """Status of voice messages for `status` and `voice`."""
     if not voice_set():
         return f"off (turn on: {_cmd()} voice on)"
+    from hermes_cli.config import get_env_value, load_config
+    if not stt_ready((load_config() or {}).get("stt") or {}, get_env_value):
+        return ("on, but Hermes's speech-to-text is not set up (set stt.provider and its key, or install "
+                "faster-whisper); apps show the mic grayed out")
     return "on: apps record voice messages; Hermes transcribes them with its speech-to-text (stt.provider)"
 
 

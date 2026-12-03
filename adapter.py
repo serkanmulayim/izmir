@@ -34,7 +34,7 @@ except ImportError:
     Hub = ProfileApi = None  # checked by check_requirements()
 from . import crypto
 from .store import (CHATS_DB, DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, VOICE_ENV, Store, data_dir, devices_store,
-                    load_shared_config, profile_id)
+                    load_shared_config, profile_id, stt_ready)
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +164,7 @@ def file_body(store: Store, chat_id: str, path: str, caption: Optional[str], voi
 
 
 def voice_on() -> bool:
-    """Apps may offer voice messages: IZMIR_VOICE is on and Hermes's speech-to-text (``stt.enabled``) is not off.
+    """Apps may offer voice messages: IZMIR_VOICE is on and Hermes's speech-to-text looks set up (stt_ready).
     The models themselves are set in Hermes (``stt.provider``, ``tts.provider``)."""
     if (get_scoped_secret(VOICE_ENV, "") or "").strip().lower() not in ("1", "true", "yes"):
         return False
@@ -172,8 +172,18 @@ def voice_on() -> bool:
         from hermes_cli.config import load_config
         stt = (load_config() or {}).get("stt") or {}
     except Exception:
-        return True  # unreadable config: Hermes's own default (speech-to-text on)
-    return str(stt.get("enabled", True)).strip().lower() not in ("false", "0", "no", "off")
+        return True  # unreadable config: let Hermes decide
+    return stt_ready(stt, lambda name: get_scoped_secret(name, ""))
+
+
+# Hermes's gateway lifecycle notices (its English texts): shown by apps as a passing banner, not as chat messages.
+LIFECYCLE_NOTICES = ("⚠️ Hermes is shutting down", "⚠️ Hermes is restarting", "♻️ Gateway online",
+                     "♻ Gateway restarted")
+
+
+def is_lifecycle_notice(text: str) -> bool:
+    """Whether an outgoing text is one of Hermes's restart or shutdown notices."""
+    return text.strip().startswith(LIFECYCLE_NOTICES)
 
 
 def server_name() -> str:
@@ -396,7 +406,13 @@ class IzmirAdapter(BasePlatformAdapter):
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        """Send a full (never truncated) text message."""
+        """Send a full (never truncated) text message; Hermes's restart notices become one passing notice."""
+        if is_lifecycle_notice(content):
+            if not self._store or not self._server:
+                return SendResult(success=False, error="not connected", retryable=True)
+            self._store.add_notice(content.strip())
+            self._server.notify()
+            return SendResult(success=True, message_id=uuid.uuid4().hex)
         return self._post(chat_id, "text", {"text": content})
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *,
@@ -675,6 +691,9 @@ async def standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Opt
         store = Store(data_dir() / CHATS_DB, keyring=keys.keyring)
         try:
             home = home_chat()
+            if is_lifecycle_notice(message) and not media_files:  # a restart notice: a passing notice, not a message
+                store.add_notice(message.strip())
+                return []
             if not accepts(store, chat_id, home):
                 return []
             ids = []

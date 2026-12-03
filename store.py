@@ -55,6 +55,31 @@ CREATE TABLE IF NOT EXISTS events (
 _CHATS_TABLES = ("conversations", "messages", "files", "deleted", "hermes_delete_pending", "events")  # chats.db only
 
 
+# Keys Hermes's cloud speech-to-text providers read (stt.provider → environment variables).
+_STT_KEYS = {"groq": ("GROQ_API_KEY",), "openai": ("VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"),
+             "mistral": ("MISTRAL_API_KEY",), "xai": ("XAI_API_KEY",), "elevenlabs": ("ELEVENLABS_API_KEY",),
+             "deepinfra": ("DEEPINFRA_API_KEY",)}
+
+
+def stt_ready(stt: dict, secret) -> bool:
+    """Best-effort: whether Hermes's speech-to-text (the ``stt`` config) looks set up to transcribe. Hermes's own
+    check is not in the plugin API, so this reads the same settings: enabled, then a provider with what it needs.
+    ``secret(name)`` reads one of the profile's environment values."""
+    if str(stt.get("enabled", True)).strip().lower() in ("false", "0", "no", "off"):
+        return False
+    import importlib.util
+    has_key = lambda names: any(str(secret(n) or "").strip() for n in names)  # noqa: E731
+    local_ok = (importlib.util.find_spec("faster_whisper") is not None
+                or has_key(("HERMES_LOCAL_STT_COMMAND",)))
+    provider = str(stt.get("provider") or "").strip().lower()
+    if provider in ("", "local"):  # Hermes picks local first, then any cloud provider with a key
+        return local_ok or any(has_key(names) for names in _STT_KEYS.values())
+    if provider in _STT_KEYS:
+        section = stt.get(provider) or {}
+        return bool(str(section.get("api_key") or "").strip()) or has_key(_STT_KEYS[provider])
+    return True  # "nous", a command provider (stt.providers.<name>) or a plugin: Hermes decides
+
+
 def sha256_hex(value: str) -> str:
     """Hex SHA-256 of a string (pairing codes are stored only as hashes)."""
     return hashlib.sha256(value.encode()).hexdigest()
@@ -489,6 +514,16 @@ class Store:
                 self._db.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone())
             self._event("conversation", data)
         return data
+
+    def add_notice(self, text: str, within: float = 120.0) -> None:
+        """Log a passing notice for apps (sync event ``notice``). Hermes sends one notice to every active chat: a
+        repeat of the latest notice within ``within`` seconds is the same notice and is skipped."""
+        now = time.time()
+        with self._lock:
+            last = self._db.execute("SELECT data, created FROM events WHERE kind = 'notice' ORDER BY seq DESC "
+                                    "LIMIT 1").fetchone()
+            if last is None or json.loads(last["data"]).get("text") != text or now - last["created"] > within:
+                self._event("notice", {"text": text, "at": now})
 
     def ensure_conversation(self, conversation_id: str, title: str) -> None:
         """Create the conversation with ``title`` if it does not exist, also after the user deleted it."""
