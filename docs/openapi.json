@@ -350,6 +350,95 @@
             "izmirSignature": []
           }
         ]
+      },
+      "delete": {
+        "operationId": "remove_profile",
+        "summary": "Stop serving a profile in apps (its chats stay on the Hermes machine)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileRemoved"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash"
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
       }
     },
     "/v1/p/{profile}/commands": {
@@ -1566,6 +1655,18 @@
         },
         "required": [
           "profile"
+        ]
+      },
+      "ProfileRemoved": {
+        "type": "object",
+        "properties": {
+          "removed": {
+            "type": "string",
+            "description": "the profile id"
+          }
+        },
+        "required": [
+          "removed"
         ]
       },
       "Commands": {

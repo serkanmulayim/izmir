@@ -250,7 +250,7 @@ class IzmirAdapter(BasePlatformAdapter):
         self._store = Store(self._data / CHATS_DB, keyring=self._keys.keyring)
         self._server = ProfileApi(self._profile, self._store, self._name, self._schedule_delivery, _command_list,
                                   self._answer_card_in_scope, self._delete_sessions_in_scope, voice=self._voice,
-                                  on_rename=self._rename_in_scope)
+                                  on_rename=self._rename_in_scope, on_remove=self._remove_in_scope)
         async with _hub_lock():
             hub = shared_hub()
             if hub is not None and getattr(hub, "version", None) != HUB_VERSION:
@@ -349,6 +349,17 @@ class IzmirAdapter(BasePlatformAdapter):
         """An app renamed this profile: keep the name for the next start (the API shows it at once)."""
         await self._save_settings_in_scope(IZMIR_NAME=name)
         self._name = name
+
+    async def _remove_in_scope(self) -> bool:
+        """An app removed this profile: stop serving it now and after restarts; False when it is the last one."""
+        async with _hub_lock():
+            if self._hub is None or self._server is None or len(self._hub.profiles) < 2:
+                return False
+            await self._save_settings_in_scope(IZMIR_ENABLED="false")
+            self._hub.remove(self._server)  # others remain, so the listener keeps running
+        logger.info("[%s] removed from the app by a paired device; serve it again with `hermes izmir setup`",
+                    self.name)
+        return True
 
     async def _answer_card_in_scope(self, message_id: str, value: str) -> tuple[int, str]:
         """Answer a card inside this profile's scope."""

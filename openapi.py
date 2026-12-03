@@ -31,6 +31,8 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/v1/keys", "keys", True, "Every KEK, locked to this device's agreement key", None, "Keys"),
     Route("PATCH", "/v1/p/{profile}", "rename_profile", True, "Rename a profile for every device", "ProfileRename",
           "ProfileResponse", (400, 404)),
+    Route("DELETE", "/v1/p/{profile}", "remove_profile", True,
+          "Stop serving a profile in apps (its chats stay on the Hermes machine)", None, "ProfileRemoved", (404, 409)),
     Route("GET", "/v1/p/{profile}/commands", "commands", True, "The profile's slash commands", None, "Commands",
           (404,)),
     Route("GET", "/v1/p/{profile}/conversations", "list_conversations", True,
@@ -89,6 +91,7 @@ SCHEMAS: dict[str, Any] = {
     "Profiles": _obj({"profiles": {"type": "array", "items": _ref("Profile")}}),
     "ProfileRename": _obj({"name": {**_STR, "description": "1-40 characters after trimming"}}),
     "ProfileResponse": _obj({"profile": _ref("Profile")}),
+    "ProfileRemoved": _obj({"removed": {**_STR, "description": "the profile id"}}),
     "Commands": _obj({"commands": {"type": "array", "items": _obj(
         {"name": _STR, "description": _STR, "args": _STR}, ["name"])}}),
     "Envelope": _obj({"v": {"const": 1}, "kek": _STR, "dek": _B64, "ct": _B64}),

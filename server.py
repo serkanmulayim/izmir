@@ -79,7 +79,8 @@ class ProfileApi:
                  commands: Callable[[], list[dict[str, str]]],
                  on_card: Callable[[str, str], Awaitable[tuple[int, str]]],
                  on_deleted: Callable[[str], Awaitable[bool]], voice: bool = False,
-                 on_rename: Optional[Callable[[str], Awaitable[None]]] = None) -> None:
+                 on_rename: Optional[Callable[[str], Awaitable[None]]] = None,
+                 on_remove: Optional[Callable[[], Awaitable[bool]]] = None) -> None:
         self.profile = profile  # profile id used in URLs ("default" for the main profile)
         self.store = store  # this profile's database
         self.name = name  # shown in the app
@@ -89,6 +90,7 @@ class ProfileApi:
         self._on_card = on_card  # answers a card: (message id, value) → (HTTP status, error text or "")
         self._on_deleted = on_deleted  # deletes Hermes's sessions of a deleted chat; False = busy, retried later
         self._on_rename = on_rename  # saves a new profile name in the profile's settings
+        self._on_remove = on_remove  # stops serving this profile and saves that; False = it is the last profile
         self._changed = asyncio.Event()  # set whenever new sync events exist
         self._typing: dict[str, float] = {}  # conversation id → typing shown until (epoch s)
         self.closed = False  # profile left the hub: wake and end long-polls
@@ -153,6 +155,15 @@ class ProfileApi:
         await self._on_rename(name)
         self.name = name
         return web.json_response({"profile": self.summary()})
+
+    async def remove_profile(self, request: web.Request) -> web.Response:
+        """Stop serving this profile in apps, now and after restarts (its chats stay on the Hermes machine)."""
+        if self._on_remove is None:
+            return _error(404, "not_found", "This profile cannot be removed here.")
+        if not await self._on_remove():
+            return _error(409, "last_profile", "This is the only profile served; apps need at least one. To stop "
+                                               "Izmir, run `hermes izmir disable` on the Hermes machine.")
+        return web.json_response({"removed": self.profile})
 
     async def rename_conversation(self, request: web.Request) -> web.Response:
         """Rename a conversation: {title: envelope} (1-60 characters after trimming)."""

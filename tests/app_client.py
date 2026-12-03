@@ -179,6 +179,10 @@ class App:
         """Rename a profile for every device."""
         return await self.http.patch(f"/v1/p/{profile}", json={"name": name})
 
+    async def remove_profile(self, profile: str):
+        """Stop serving a profile in apps."""
+        return await self.http.delete(f"/v1/p/{profile}")
+
     async def rename(self, profile: str, conv: str, title: str):
         """Rename a conversation (encrypted title)."""
         env = self.c.seal_envelope(self.current, self.keks[self.current], title.encode(),

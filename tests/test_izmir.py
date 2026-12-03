@@ -715,8 +715,8 @@ def test_profiles_share_one_listener(env, monkeypatch, capsys, tmp_path):
     asyncio.run(flow())
 
 
-def test_renaming_a_profile_from_the_app(env, monkeypatch, capsys, tmp_path):
-    """An app renames a profile: every device sees it and the setting is saved."""
+def test_renaming_and_removing_a_profile_from_the_app(env, monkeypatch, capsys, tmp_path):
+    """An app renames a profile and removes one: every device sees it, the settings are saved, the last one stays."""
     registry, manager, _ = env
     main = _adapter(registry, monkeypatch, [])
     factory = registry.get("izmir").adapter_factory
@@ -753,6 +753,19 @@ def test_renaming_a_profile_from_the_app(env, monkeypatch, capsys, tmp_path):
                     assert r.status_code == 400 and r.json()["error"]["code"] == "bad_name"
                 assert (await app.rename_profile("nobody", "X")).status_code == 404
                 assert await names(app) == ["Test Hermes", "Office"] and len(saved) == 1
+                # Removing: gone for every device at once, saved for the next start, chats left in place.
+                conv = uuid.uuid4().hex
+                assert (await app.send("work", conv, "kept")).status_code == 200
+                r = await app.remove_profile("work")
+                assert r.status_code == 200 and r.json() == {"removed": "work"}
+                assert saved[-1] == {"IZMIR_ENABLED": "false"}
+                assert await names(other) == ["Test Hermes"]
+                assert (await http.get("/v1/p/work/commands")).status_code == 404
+                assert (work_home / "plugin-data" / "izmir").exists() or any(work_home.rglob("chats.db"))
+                # The last profile cannot be removed from an app (apps would lose the listener).
+                r = await app.remove_profile("default")
+                assert r.status_code == 409 and r.json()["error"]["code"] == "last_profile"
+                assert await names(app) == ["Test Hermes"] and saved[-1] == {"IZMIR_ENABLED": "false"} and len(saved) == 2
         finally:
             await work.disconnect()
             await main.disconnect()
@@ -1259,6 +1272,7 @@ def test_responses_match_the_openapi_schemas(env, monkeypatch, capsys):
                 check("Sync", (await http.get("/v1/p/default/sync", params={"cursor": 0})).json())
                 check("ConversationResponse", (await app.rename("default", conv, "Renamed")).json())
                 check("ProfileResponse", (await app.rename_profile("default", "Renamed Hermes")).json())
+                check("Error", (await app.remove_profile("default")).json())
                 r, _, _ = await app.upload("default", conv, b"bytes")
                 check("FileResponse", r.json())
                 check("ConversationPage", (await http.get("/v1/p/default/conversations")).json())

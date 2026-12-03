@@ -51,7 +51,7 @@ cache and logs, so data at rest on the Hermes machine is protected only as well 
 | Strangers who reach the port probe Izmir or flood pairing | With a passphrase, `health` and `pair` answer only requests with the token derived from it (or, for `health`, signed by a paired device); everything else needs a device signature |
 | A lost phone | `izmir revoke <id>` locks it out at once and starts a new KEK, so it cannot read new messages |
 | A copy of Izmir's folder alone (e.g. a backup) | Stored encrypted; KEKs are sealed with the master key (file mode 0600); devices are stored only as public keys. Hermes keeps its own plain copy on the same machine ([where it ends](#1-why-end-to-end-encryption)) |
-| The API reaches admin functions | Chat requests, plus one that changes only Izmir's own setting of a profile: its name in apps. No Hermes config, approval or shell endpoints |
+| The API reaches admin functions | Chat requests, plus two that change only Izmir's own settings of a profile: its name in apps, and whether apps are served (a paired device can remove a profile from apps, never the last one; serving it again needs the Hermes machine). No Hermes config, approval or shell endpoints |
 
 ## 3. Keys
 
