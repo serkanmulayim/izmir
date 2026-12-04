@@ -23,7 +23,7 @@ from typing import Any, Awaitable, Callable, Optional
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from . import crypto
+from . import crypto, notify
 from .openapi import ROUTES
 from .store import Store, ecc_only_allowed, load_passphrase
 
@@ -84,7 +84,8 @@ class ProfileApi:
                  on_card: Callable[[str, str], Awaitable[tuple[int, str]]],
                  on_deleted: Callable[[str], Awaitable[bool]], voice: bool = False,
                  on_rename: Optional[Callable[[str], Awaitable[None]]] = None,
-                 on_remove: Optional[Callable[[], Awaitable[bool]]] = None) -> None:
+                 on_remove: Optional[Callable[[], Awaitable[bool]]] = None,
+                 ntfy: Optional[notify.Ntfy] = None) -> None:
         self.profile = profile  # profile id used in URLs ("default" for the main profile)
         self.store = store  # this profile's database
         self.name = name  # shown in the app
@@ -99,6 +100,11 @@ class ProfileApi:
         self._typing: dict[str, float] = {}  # conversation id → typing shown until (epoch s)
         self.closed = False  # profile left the hub: wake and end long-polls
         self.boot = ""  # the hub's boot id, set when the hub serves this profile
+        self.ntfy = ntfy  # this profile's ntfy settings when its notifications are on, else None
+        self.ntfy_grace = notify.GRACE_S  # how long a phone has to ask for news before a notification is sent
+        self._syncs = 0  # sync requests received so far
+        self._ntfy_sent = False  # a notification went out and no phone has asked for news since
+        self._ntfy_task: Optional[asyncio.Task] = None  # the notification waiting for its grace time
 
     def notify(self) -> None:
         """New events exist: wake every waiting sync call."""
@@ -114,13 +120,40 @@ class ProfileApi:
         self._typing.pop(conversation_id, None)
 
     def close(self) -> None:
-        """Stop serving: end waiting long-polls."""
+        """Stop serving: end waiting long-polls and drop a waiting notification."""
         self.closed = True
         self._changed.set()
+        if self._ntfy_task:
+            self._ntfy_task.cancel()
+
+    def unseen(self) -> None:
+        """Hermes wrote a message: send the ntfy notification unless a phone asks for news within the grace time
+        (a connected phone asks again at once and shows the message itself). One notification until a phone asks.
+        Callers pass nothing in: the notification is notify.py's fixed text, whatever the message was."""
+        if self.ntfy is None or self._ntfy_sent or self.closed:
+            return
+        if self._ntfy_task:
+            self._ntfy_task.cancel()  # the grace time starts again with every message
+        self._ntfy_task = asyncio.get_running_loop().create_task(self._notify_later(self._syncs))
+
+    async def _notify_later(self, syncs: int) -> None:
+        """Wait the grace time; post the notification when no sync request arrived meanwhile."""
+        await asyncio.sleep(self.ntfy_grace)
+        if self._syncs != syncs or self.closed or self.ntfy is None:
+            return
+        self._ntfy_sent = True
+        sent, problem = await notify.publish(self.ntfy)
+        if not sent:
+            self._ntfy_sent = False
+            logger.warning("[izmir] profile %s: ntfy notification not sent: %s", self.profile, problem)
+
+    async def notifications(self, request: web.Request) -> web.Response:
+        """What the phone's ntfy app subscribes to, or null when this profile sends no notifications."""
+        return web.json_response({"ntfy": notify.app_details(self.ntfy) if self.ntfy else None})
 
     def summary(self) -> dict[str, Any]:
         """Row for GET /v1/profiles."""
-        return {"id": self.profile, "name": self.name, "voice": self.voice}
+        return {"id": self.profile, "name": self.name, "voice": self.voice, "ntfy": self.ntfy is not None}
 
     # -- handlers (called by the hub after authentication) ---------------------------------
 
@@ -253,6 +286,8 @@ class ProfileApi:
             wait = min(MAX_WAIT_S, max(0, int(request.query.get("wait", "0"))))
         except ValueError:
             return _error(400, "bad_query", "cursor and wait must be integers.")
+        self._syncs += 1  # a phone asks for news: it shows them itself
+        self._ntfy_sent = False
         if cursor < 0:  # a client that only wants news from now on (e.g. a background notifier)
             return web.json_response({"events": [], "cursor": self.store.last_seq(), "more": False, "typing": [],
                                       "boot": self.boot})

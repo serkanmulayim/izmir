@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import crypto, qr
+from . import crypto, notify, qr
 from .store import (DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, VOICE_ENV, PAIR_CODE_TTL_S, stt_ready, Store, deployment_dir, devices_store, relock_all,
                     load_passphrase, load_shared_config, profile_id, save_passphrase, save_shared_config)
 
@@ -83,6 +83,17 @@ def setup(parser: argparse.ArgumentParser) -> None:
     v = sub.add_parser("voice", help="Let apps offer voice messages for this profile (the models are set in Hermes: "
                                      "stt.provider, tts.provider)")
     v.add_argument("state", nargs="?", choices=("on", "off"), help="Turn it on or off (leave out to show it)")
+    n = sub.add_parser("ntfy", help="Notifications through an ntfy server for this profile: the phone's ntfy app "
+                                    "shows \"You have messages in Purpie\" while the app is closed")
+    n.add_argument("state", nargs="?", choices=("on", "off", "test"),
+                   help="Turn them on (asks for what is missing) or off, or send one notification now (leave out to "
+                        "show the settings)")
+    n.add_argument("--url", default=None, help=f"The ntfy server as Izmir reaches it (default {notify.DEFAULT_URL})")
+    n.add_argument("--topic", default=None, help="The topic (default: a new random one)")
+    n.add_argument("--app-url", default=None, help="The same ntfy server as phones reach it, e.g. "
+                                                   "https://my-hermes.example.ts.net:8443")
+    n.add_argument("--app-user", default=None, help="User name of the phones' ntfy account (read only)")
+    n.add_argument("--again", action="store_true", help="Ask for every value again (to change an account)")
     sub.add_parser("devices", help="List paired devices")
     r = sub.add_parser("revoke", help="Revoke a paired device (also starts a new encryption key)")
     r.add_argument("device_id", help="Device id or its first characters (see the devices command)")
@@ -412,6 +423,71 @@ def voice_line() -> str:
         return ("on, but Hermes's speech-to-text is not set up (set stt.provider and its key, or install "
                 "faster-whisper); apps show the mic grayed out")
     return "on: apps record voice messages; Hermes transcribes them with its speech-to-text (stt.provider)"
+
+
+def ntfy_line() -> str:
+    """Status of the ntfy notifications, for `status` and `ntfy`."""
+    from hermes_cli.config import get_env_value
+    if not notify.enabled(get_env_value):
+        return f"off (turn on: {_cmd()} ntfy on)"
+    settings, problems = notify.read(get_env_value)
+    if settings is None:
+        return "on, but not sent: " + "; ".join(problems)
+    return (f"on: topic {settings.topic} on {settings.url} (phones: {settings.app_url}"
+            f"{', user ' + settings.app_user if settings.app_user else ''})")
+
+
+def set_ntfy(args) -> None:
+    """Turn the ntfy notifications on (asking for the values that are missing) or off, and save that."""
+    from hermes_cli.config import get_env_value
+    from hermes_cli.gateway_setup_wizard import save_env_values
+    if args.state == "off":
+        save_env_values(**{notify.NTFY_ENV: "false"})
+        return
+
+    def current(name: str) -> str:
+        """The saved value of one setting."""
+        return (get_env_value(name) or "").strip()
+
+    given = {notify.NTFY_URL_ENV: getattr(args, "url", None), notify.NTFY_TOPIC_ENV: getattr(args, "topic", None),
+             notify.NTFY_APP_URL_ENV: getattr(args, "app_url", None),
+             notify.NTFY_APP_USER_ENV: getattr(args, "app_user", None)}
+    values = {name: text.strip() for name, text in given.items() if text is not None}
+    first = getattr(args, "again", False) or not current(notify.NTFY_TOPIC_ENV)  # ask for everything
+    if notify.NTFY_URL_ENV not in values and (first or not current(notify.NTFY_URL_ENV)):
+        values[notify.NTFY_URL_ENV] = _prompt("ntfy server, as Izmir reaches it",
+                                              current(notify.NTFY_URL_ENV) or notify.DEFAULT_URL)
+    if notify.NTFY_TOPIC_ENV not in values and first:
+        values[notify.NTFY_TOPIC_ENV] = _prompt("Topic", current(notify.NTFY_TOPIC_ENV)
+                                                or "purpie-" + uuid.uuid4().hex[:16])
+    if first:
+        values[notify.NTFY_TOKEN_ENV] = _secret("Izmir's ntfy account, write only (token or user:password; Enter "
+                                                "for none)").strip()
+    if notify.NTFY_APP_URL_ENV not in values and (first or not current(notify.NTFY_APP_URL_ENV)):
+        values[notify.NTFY_APP_URL_ENV] = _prompt("The same ntfy server, as phones reach it (https://host:port)",
+                                                  current(notify.NTFY_APP_URL_ENV))
+    if notify.NTFY_APP_USER_ENV not in values and first:
+        values[notify.NTFY_APP_USER_ENV] = _prompt("The phones' ntfy user, read only (Enter for none)",
+                                                   current(notify.NTFY_APP_USER_ENV))
+    if values.get(notify.NTFY_APP_USER_ENV):  # a new or changed user: its password
+        values[notify.NTFY_APP_PASSWORD_ENV] = _secret("The phones' ntfy password").strip()
+    merged = {**{name: current(name) for name in (notify.NTFY_URL_ENV, notify.NTFY_TOPIC_ENV, notify.NTFY_TOKEN_ENV,
+                                                   notify.NTFY_APP_URL_ENV, notify.NTFY_APP_USER_ENV,
+                                                   notify.NTFY_APP_PASSWORD_ENV)}, **values}
+    _, problems = notify.read(merged.get)
+    if problems:
+        raise SystemExit("izmir: nothing saved: " + "; ".join(problems))
+    save_env_values(**{**values, notify.NTFY_ENV: "true"})
+
+
+def send_test_ntfy() -> None:
+    """Send one notification now and say whether the ntfy server took it."""
+    from hermes_cli.config import get_env_value
+    settings, problems = notify.read(get_env_value)
+    if settings is None:
+        raise SystemExit("izmir: " + "; ".join(problems))
+    sent, problem = asyncio.run(notify.publish(settings))
+    print(f'Sent "{notify.TEXT}" to topic {settings.topic}.' if sent else f"Not sent: {problem}.")
 
 
 def home_line() -> str:
@@ -784,6 +860,7 @@ def handle(args: argparse.Namespace) -> None:
             print("Encryption keys:  " + keys_line())
             print("Home chat:        " + home_line())
             print("Voice messages:   " + voice_line())
+            print("Notifications:    " + ntfy_line())
             print(f"Profile '{profile_id()}': {'enabled' if _enabled() else 'not enabled'}")
             if messaging_missing():
                 print(MESSAGING_HINT)
@@ -800,6 +877,15 @@ def handle(args: argparse.Namespace) -> None:
             save_env_values(**{VOICE_ENV: "true" if args.state == "on" else "false"})
             print("Restart the gateway to apply: hermes gateway restart")
         print("Voice messages: " + voice_line())
+        return
+    if args.izmir_cmd == "ntfy":
+        if args.state == "test":
+            send_test_ntfy()
+            return
+        if args.state:
+            set_ntfy(args)
+            print("Restart the gateway to apply: hermes gateway restart")
+        print("Notifications: " + ntfy_line())
         return
     if args.izmir_cmd == "passphrase":
         if getattr(args, "remove", False):

@@ -623,6 +623,96 @@
         ]
       }
     },
+    "/v1/p/{profile}/notifications": {
+      "get": {
+        "operationId": "notifications",
+        "summary": "What the phone's ntfy app subscribes to for this profile's notifications; ntfy is null when they are off",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/SignaturePq"
+          },
+          {
+            "$ref": "#/components/parameters/profile"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Notifications"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
     "/v1/p/{profile}/conversations": {
       "get": {
         "operationId": "list_conversations",
@@ -1845,11 +1935,58 @@
           },
           "voice": {
             "type": "boolean"
+          },
+          "ntfy": {
+            "type": "boolean",
+            "description": "this profile sends ntfy notifications"
           }
         },
         "required": [
           "id",
           "name"
+        ]
+      },
+      "Ntfy": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "the ntfy server as phones reach it"
+          },
+          "topic": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string",
+            "description": "the phones' read-only ntfy account; empty when there is none"
+          },
+          "password": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "topic",
+          "user",
+          "password"
+        ]
+      },
+      "Notifications": {
+        "type": "object",
+        "properties": {
+          "ntfy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Ntfy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ntfy"
         ]
       },
       "Profiles": {

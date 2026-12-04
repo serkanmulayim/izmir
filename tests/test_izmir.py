@@ -541,6 +541,173 @@ def test_voice_messages_switch(env, monkeypatch, capsys):
     assert saved == {"IZMIR_VOICE": "false"}
 
 
+class _FakeNtfy:
+    """A stand-in ntfy server on a free port (its own thread): records every post and answers ``status``."""
+
+    def __init__(self) -> None:
+        import http.server
+        import threading
+        self.posts: list[tuple[str, dict, bytes]] = []  # (path, headers in lower case, body) of every post
+        self.status = 200  # what the next posts are answered with
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            """Records one post."""
+
+            def do_POST(self) -> None:
+                """Keep the request and answer with the chosen status."""
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                fake.posts.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                self.send_response(fake.status)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args) -> None:
+                """No request log in the test output."""
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"  # the address Izmir posts to
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        """Stop the server."""
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def test_ntfy_notifications(env, monkeypatch, capsys):
+    """`hermes izmir ntfy on` makes Izmir post one fixed text to an ntfy topic when Hermes writes while no phone is
+    connected: nothing from a chat is in it, a connected phone gets none, notices send none, a failing ntfy server
+    does not disturb chats, and a paired phone can read what its ntfy app subscribes to."""
+    registry, manager, _ = env
+    import getpass
+    import hermes_cli.gateway_setup_wizard as wizard
+    saved: dict = {}
+    monkeypatch.setattr(wizard, "save_env_values", lambda **v: saved.update(v))
+    answers = iter(["tk_izmirwrite", "phone-secret"])  # the two hidden questions, in order
+    monkeypatch.setattr(getpass, "getpass", lambda *a, **k: next(answers))
+    fake = _FakeNtfy()
+    app_url = "https://my-hermes.example.ts.net:8443"
+
+    def ntfy(**args):
+        """Run `hermes izmir ntfy` with these arguments."""
+        _cli(manager, izmir_cmd="ntfy", **{"state": None, "url": None, "topic": None, "app_url": None,
+                                           "app_user": None, "again": False, **args})
+
+    _cli(manager, izmir_cmd="status")
+    assert "Notifications:    off" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="nothing saved"):  # a topic that could change the address is refused
+        ntfy(state="on", url=fake.url, topic="a/b?x", app_url=app_url, app_user="phone")
+    assert saved == {}
+    answers = iter(["tk_izmirwrite", "phone-secret"])
+    ntfy(state="on", url=fake.url + "/", topic="purpie-test", app_url=app_url, app_user="phone")
+    assert saved == {"IZMIR_NTFY": "true", "IZMIR_NTFY_URL": fake.url + "/", "IZMIR_NTFY_TOPIC": "purpie-test",
+                     "IZMIR_NTFY_TOKEN": "tk_izmirwrite", "IZMIR_NTFY_APP_URL": app_url,
+                     "IZMIR_NTFY_APP_USER": "phone", "IZMIR_NTFY_APP_PASSWORD": "phone-secret"}
+    for key, value in saved.items():  # what the profile's .env now holds
+        monkeypatch.setenv(key, value)
+    capsys.readouterr()
+    _cli(manager, izmir_cmd="status")
+    assert f"Notifications:    on: topic purpie-test on {fake.url} (phones: {app_url}, user phone)" in capsys.readouterr().out
+    ntfy(state="test")  # one notification now
+    assert 'Sent "You have messages in Purpie" to topic purpie-test.' in capsys.readouterr().out
+    assert len(fake.posts) == 1
+    adapter = _adapter(registry, monkeypatch, [])
+    text = _pair_code(manager, capsys)
+    secret = "TOP-SECRET-REPLY-" + uuid.uuid4().hex  # must never reach the ntfy server
+
+    async def quiet(seconds: float = 0.6) -> int:
+        """Wait longer than the grace time; returns how many posts the ntfy server has by then."""
+        await asyncio.sleep(seconds)
+        return len(fake.posts)
+
+    async def flow():
+        assert await adapter.connect()
+        adapter._server.ntfy_grace = 0.2  # the tests do not wait the real grace time
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+                assert [p["ntfy"] for p in (await http.get("/v1/profiles")).json()["profiles"]] == [True]
+                details = (await http.get("/v1/p/default/notifications")).json()
+                assert details == {"ntfy": {"url": app_url, "topic": "purpie-test", "user": "phone",
+                                            "password": "phone-secret"}}  # Izmir's own account is not in it
+                _schema_check("Notifications", details)
+                conv = uuid.uuid4().hex
+                await app.send("default", conv, "hi")
+                cursor = (await app.sync("default"))["cursor"]
+                # 1. The phone is away: one notification, and only the fixed text.
+                assert (await adapter.send(conv, secret)).success
+                assert await quiet() == 2
+                path, headers, body = fake.posts[-1]
+                assert (path, body) == ("/purpie-test", b"You have messages in Purpie")
+                assert headers["title"] == "Purpie" and headers["authorization"] == "Bearer tk_izmirwrite"
+                assert headers["icon"].startswith("https://raw.githubusercontent.com/serkanmulayim/purpie/")
+                assert secret not in repr(fake.posts) and conv not in repr(fake.posts)
+                # 2. More messages before the phone comes back: no second notification.
+                assert (await adapter.send(conv, "another")).success
+                assert await quiet() == 2
+                # 3. The phone is connected: it asks again after each message, so no notification.
+                waiting = asyncio.create_task(app.sync("default", cursor, wait=5))
+                await asyncio.sleep(0.05)
+                assert (await adapter.send(conv, "while connected")).success
+                cursor = (await waiting)["cursor"]
+                await app.sync("default", cursor)  # what a connected app does next
+                assert await quiet() == 2
+                # 4. Restart notices are not messages: no notification.
+                assert (await adapter.send(conv, "⚠️ Hermes is restarting — your current task will be interrupted.")).success
+                assert await quiet() == 2
+                # 5. The phone left: the next message notifies again.
+                assert (await adapter.send(conv, "after it left")).success
+                assert await quiet() == 3
+                # 6. `hermes send` and cron from another process notify at once.
+                await app.sync("default", cursor)
+                assert (await registry.get("izmir").standalone_sender_fn(None, conv, "from cron"))["success"]
+                assert len(fake.posts) == 4 and fake.posts[-1][2] == b"You have messages in Purpie"
+                # 7. The ntfy server refuses: the reply is stored all the same, and the next message tries again.
+                await app.sync("default", cursor)
+                fake.status = 403
+                assert (await adapter.send(conv, "refused")).success
+                assert await quiet() == 5
+                fake.status = 200
+                assert (await adapter.send(conv, "accepted")).success
+                assert await quiet() == 6
+                texts = [e["data"]["body"]["text"] for e in (await app.sync("default"))["events"]
+                         if e["kind"] == "message" and e["data"]["sender"] == "agent"]
+                assert texts == [secret, "another", "while connected", "after it left", "from cron", "refused", "accepted"]
+        finally:
+            await adapter.disconnect()
+
+    async def flow_off():
+        """With the notifications off, apps are told so and nothing is posted."""
+        off = _adapter(registry, monkeypatch, [])
+        assert await off.connect()
+        off._server.ntfy_grace = 0.1
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{off.port}", timeout=10, verify=False) as http:
+                await _paired(http, off, _pair_code(manager, capsys))
+                assert [p["ntfy"] for p in (await http.get("/v1/profiles")).json()["profiles"]] == [False]
+                assert (await http.get("/v1/p/default/notifications")).json() == {"ntfy": None}
+                assert (await off.send(uuid.uuid4().hex, "nobody is told")).success
+                assert await quiet(0.4) == 6
+        finally:
+            await off.disconnect()
+
+    try:
+        asyncio.run(flow())
+        ntfy(state="off")
+        assert saved["IZMIR_NTFY"] == "false"
+        monkeypatch.setenv("IZMIR_NTFY", "false")
+        asyncio.run(flow_off())
+        monkeypatch.setenv("IZMIR_NTFY", "true")
+        monkeypatch.setenv("IZMIR_NTFY_TOPIC", "")  # on, but incomplete: said in status, nothing is sent
+        _cli(manager, izmir_cmd="status")
+        assert "Notifications:    on, but not sent: IZMIR_NTFY_TOPIC" in capsys.readouterr().out
+        asyncio.run(flow_off())
+    finally:
+        fake.close()
+
+
 def test_restart_notices_are_passing_notices(env, monkeypatch, capsys):
     """Hermes's restart and shutdown notices are not stored as chat messages: apps get one `notice` event each."""
     registry, manager, _ = env
@@ -745,7 +912,7 @@ def test_renaming_and_removing_a_profile_from_the_app(env, monkeypatch, capsys, 
                     return [p["name"] for p in (await device.http.get("/v1/profiles")).json()["profiles"]]
 
                 r = await app.rename_profile("work", "  Office  ")
-                assert r.status_code == 200 and r.json() == {"profile": {"id": "work", "name": "Office", "voice": False}}
+                assert r.status_code == 200 and r.json() == {"profile": {"id": "work", "name": "Office", "voice": False, "ntfy": False}}
                 assert saved == [{"IZMIR_NAME": "Office"}]
                 assert await names(other) == ["Test Hermes", "Office"]  # the other phone sees it
                 for bad in ("", "   ", "x" * 41, "two\nlines", 7):
@@ -1346,6 +1513,7 @@ def test_responses_match_the_openapi_schemas(env, monkeypatch, capsys):
                 check("Profiles", (await http.get("/v1/profiles")).json())
                 check("Keys", (await http.get("/v1/keys")).json())
                 check("Commands", (await http.get("/v1/p/default/commands")).json())
+                check("Notifications", (await http.get("/v1/p/default/notifications")).json())
                 conv = uuid.uuid4().hex
                 check("MessageResponse", (await app.send("default", conv, "hi")).json())
                 check("Sync", (await http.get("/v1/p/default/sync", params={"cursor": 0})).json())

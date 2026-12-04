@@ -7,8 +7,9 @@
 - [3. Pairing](#3-pairing)
 - [4. Home chat](#4-home-chat)
 - [5. Voice messages](#5-voice-messages)
-- [6. Backups](#6-backups)
-- [7. Removing Izmir](#7-removing-izmir)
+- [6. Notifications](#6-notifications)
+- [7. Backups](#7-backups)
+- [8. Removing Izmir](#8-removing-izmir)
 
 ## 1. Commands
 
@@ -26,12 +27,13 @@ hermes izmir revoke <id>                       # lock a phone out now; also star
 hermes izmir passphrase [--remove]             # set, change or remove the pairing passphrase
 hermes izmir home [on|off] [--name <title>]    # the home chat for cron results and `hermes send` (section 4)
 hermes izmir voice [on|off]                    # let the app send voice messages (section 5)
+hermes izmir ntfy [on|off|test]                # "You have messages" through an ntfy server (section 6)
 hermes izmir rotate-keys                       # new encryption key; stored messages are locked again with it
 hermes izmir disable <profile>                 # stop serving one profile
 hermes -p <profile> izmir setup --name <name>  # rename a profile in apps (or long-press it in the app)
 hermes plugins update izmir                    # update for every profile, then: hermes gateway restart
 
-# remove (section 7)
+# remove (section 8)
 hermes izmir disable [<profile>]               # each served profile, then: hermes gateway restart
 hermes izmir purge                             # delete Izmir's data for every profile
 hermes plugins remove izmir
@@ -143,7 +145,28 @@ The models are Hermes settings
 Apps show the button grayed out while Hermes's speech-to-text is not set up (`stt.enabled` false, or no provider
 with what it needs, e.g. its API key); `hermes izmir status` says so. Restart the gateway after a change.
 
-## 6. Backups
+## 6. Notifications
+
+Optional, off by default: while the app is closed, the phone's [ntfy](https://ntfy.sh) app shows "You have messages
+in Purpie" ([what it does](notifications.md#1-what-it-does)).
+
+1. Run an ntfy server on the Hermes machine, with one account that only writes the topic (Izmir) and one that only
+   reads it (phones): [the steps](notifications.md#2-the-ntfy-server).
+2. In each profile that should notify:
+
+   ```
+   hermes -p <profile> izmir ntfy on      # asks five questions
+   hermes gateway restart
+   hermes -p <profile> izmir ntfy test    # sends the notification once
+   ```
+
+   [What to answer](notifications.md#3-izmir).
+
+3. [The phone](notifications.md#4-the-phone).
+
+`hermes izmir ntfy` shows the settings, `ntfy on --again` asks for them again, `ntfy off` stops the notifications.
+
+## 7. Backups
 
 Izmir's data is in `plugin-data/izmir` of the main Hermes home (`deployment.db` with the paired devices and the
 keys, and the key files) and of each profile (`chats.db` and `blobs`). Copy these folders to back up.
@@ -154,7 +177,7 @@ keys, and the key files) and of each profile (`chats.db` and `blobs`). Copy thes
 - The other way round does not work: a `deployment.db` older than a `chats.db` lacks the newer keys.
 - `hermes izmir status` shows how many retired keys are kept.
 
-## 7. Removing Izmir
+## 8. Removing Izmir
 
 `hermes plugins remove izmir` deletes Izmir's code only; its data (paired devices, keys, chats) stays in
 `plugin-data`, so a reinstall keeps every phone paired. To remove everything:

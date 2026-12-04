@@ -34,6 +34,7 @@ try:  # aiohttp comes with Hermes's [messaging] extra; without it the CLI still 
 except ImportError:
     Hub = ProfileApi = None  # checked by check_requirements()
 from . import crypto
+from . import notify
 from .store import (CHATS_DB, DEFAULT_HOME_NAME, HOME_ENV, HOME_NAME_ENV, VOICE_ENV, Store, data_dir, devices_store, relock_all,
                     load_shared_config, profile_id, stt_ready)
 
@@ -230,6 +231,7 @@ class IzmirAdapter(BasePlatformAdapter):
         self._name = server_name()  # shown in the app
         self._home = home_chat()  # (home chat id, title), read while the profile scope is active
         self._voice = voice_on()  # apps may offer voice messages for this profile
+        self._ntfy = notify.active(lambda name: get_scoped_secret(name, ""))  # ntfy settings when notifications are on
         self._store: Optional[Store] = None  # this profile's database while connected
         self._keys: Optional[Store] = None  # the deployment database (its Keyring encrypts this profile's data)
         self._relock: Optional[asyncio.Future] = None  # the background re-lock started at connect
@@ -260,7 +262,8 @@ class IzmirAdapter(BasePlatformAdapter):
         self._relock = self._loop.run_in_executor(None, _relock_quietly)
         self._server = ProfileApi(self._profile, self._store, self._name, self._schedule_delivery, _command_list,
                                   self._answer_card_in_scope, self._delete_sessions_in_scope, voice=self._voice,
-                                  on_rename=self._rename_in_scope, on_remove=self._remove_in_scope)
+                                  on_rename=self._rename_in_scope, on_remove=self._remove_in_scope,
+                                  ntfy=self._ntfy)
         async with _hub_lock():
             hub = shared_hub()
             if hub is not None and getattr(hub, "version", None) != HUB_VERSION:
@@ -448,9 +451,19 @@ class IzmirAdapter(BasePlatformAdapter):
         self._store.add_message(message_id, chat_id, "agent", mtype, body, "sent")
         if mtype != "metrics":
             self._server.stop_typing(chat_id)
+            self._unseen()
         self._server.notify()
         _LIVE[chat_id] = self
         return SendResult(success=True, message_id=message_id)
+
+    def _unseen(self) -> None:
+        """A message for the user was stored: let the profile's API decide about an ntfy notification."""
+        try:
+            asyncio.get_running_loop()
+            self._server.unseen()
+        except RuntimeError:  # called from a hook thread: hand over to the gateway loop
+            if self._loop:
+                self._loop.call_soon_threadsafe(self._server.unseen)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -799,6 +812,11 @@ async def standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Opt
         ids = await asyncio.to_thread(write)
     except Exception as exc:  # reported to Hermes, which shows it to the caller
         return {"error": f"izmir: {exc}"}
+    ntfy = notify.active(lambda name: get_scoped_secret(name, ""))
+    if ids and ntfy:  # no gateway here to see whether a phone is connected: notify at once
+        sent, problem = await notify.publish(ntfy)
+        if not sent:
+            logger.warning("[izmir] ntfy notification not sent: %s", problem)
     return {"success": True, "message_id": ids[-1] if ids else uuid.uuid4().hex}
 
 

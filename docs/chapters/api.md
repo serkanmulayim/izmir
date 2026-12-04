@@ -39,10 +39,11 @@ what post-quantum mode adds is listed under it.
 | `GET /v1/pq-keys` | no | – | `{kem, dsa}`: Izmir's ML-KEM-1024 and ML-DSA-87 public keys, base64url; the app checks them against the fingerprint in the QR ([pairing](encryption-and-pairing-protocol.md#steps-in-post-quantum-mode)). `404 pq_unavailable` when this Izmir's Python lacks the algorithms |
 | `POST /v1/pair` | no | `{epk, box}` ([pairing](encryption-and-pairing-protocol.md#4-pairing)) | `{epk, box}` |
 | `GET /v1/keys` | yes | – | `{current, epk, keys:[{id, key}]}` ([key delivery](encryption-and-pairing-protocol.md#5-key-delivery)): every KEK Izmir hands out. After a [rotation](encryption-and-pairing-protocol.md#7-key-rotation) older KEKs are no longer listed; the app keeps the ones it has for its cache |
-| `GET /v1/profiles` | yes | – | `{profiles:[{id, name, voice}]}`: `voice` true when the app may offer voice messages ([setup](setup.md#5-voice-messages)) |
-| `PATCH /v1/p/{p}` | yes | `{name}` (1-40 characters) | `{profile:{id, name, voice}}`: renames the profile for every device and saves it (`IZMIR_NAME`); other devices see it at their next profile list |
+| `GET /v1/profiles` | yes | – | `{profiles:[{id, name, voice, ntfy}]}`: `voice` true when the app may offer voice messages ([setup](setup.md#5-voice-messages)); `ntfy` true when the profile sends [ntfy notifications](notifications.md) |
+| `PATCH /v1/p/{p}` | yes | `{name}` (1-40 characters) | `{profile:{id, name, voice, ntfy}}`: renames the profile for every device and saves it (`IZMIR_NAME`); other devices see it at their next profile list |
 | `DELETE /v1/p/{p}` | yes | – | `{removed:<id>}`: stops serving the profile now and after restarts (`IZMIR_ENABLED=false`); its chats stay on the Hermes machine and `hermes -p <profile> izmir setup` serves it again. `409 last_profile` for the only served profile |
 | `GET /v1/p/{p}/commands` | yes | – | `{commands:[{name, description, args}]}` |
+| `GET /v1/p/{p}/notifications` | yes | – | `{ntfy: {url, topic, user, password}}`: what the phone's ntfy app subscribes to ([notifications](notifications.md#4-the-phone)); `{ntfy: null}` when the profile sends none |
 | `GET /v1/p/{p}/conversations` | yes | `?before=<id>&limit=<1-200>` | `{conversations, more}`: by last activity, newest first |
 | `GET /v1/p/{p}/conversations/{id}/messages` | yes | `?before=<message id>&limit=<1-200>` | `{messages, more}`: newest first |
 | `PATCH /v1/p/{p}/conversations/{id}` | yes | `{title:<envelope>}` | `{conversation}` |
