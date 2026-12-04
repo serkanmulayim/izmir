@@ -4,7 +4,7 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) platform plugin that serves chat apps directly from
 the Hermes gateway, with no backend in between. Any app that speaks the protocol can use it;
-[Purpie](https://github.com/serkanmulayim/purpie) (Android, iPhone and iPad) is the first.
+[Purpie](https://github.com/serkanmulayim/purpie) (Android and iOS) is the first.
 
 ```mermaid
 flowchart LR
@@ -20,7 +20,8 @@ flowchart LR
 - Post-quantum cryptography (PQC) for every phone that supports it (Android 17+, iOS 26+): ML-KEM-1024 and
   ML-DSA-87 next to P-256 for pairing, key delivery and signatures. Other phones fall back to elliptic-curve
   cryptography (ECC, P-256) from the same QR; a setup setting can refuse them
-  ([the two modes](docs/chapters/encryption-and-pairing-protocol.md#the-two-modes)).
+  ([the two modes](docs/chapters/encryption-and-pairing-protocol.md#the-two-modes)). **Support for ECC-only phones
+  will be removed soon:** pairing will then need PQC (P-256 stays, together with ML-KEM and ML-DSA).
 - One listener per Hermes, shared by every served profile; each profile keeps its own chats.
 - Sync with no loss while offline, delivery status, typing, approval and question cards, files both ways.
 - A home chat for cron results (`deliver: izmir`) and `hermes send --to izmir`.
