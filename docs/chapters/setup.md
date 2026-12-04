@@ -180,9 +180,17 @@ keys, and the key files) and of each profile (`chats.db` and `blobs`). Copy thes
 
 1. `hermes izmir disable <profile>` for each served profile (and `hermes izmir disable` for the main one), then
    `hermes gateway restart`.
-2. Optionally `hermes izmir purge`: it deletes Izmir's data folders for every profile, and nothing else. It refuses
-   while a profile still serves Izmir or Izmir still answers on its port, shows what it will delete, and asks
-   twice. There is no backup: every phone must pair again. `--dry-run` only shows what it would delete.
+2. Optionally `hermes izmir purge`: it deletes Izmir's data folders for every profile. It refuses while a profile
+   still serves Izmir or Izmir still answers on its port, shows what it will delete, and asks twice. There is no
+   backup: every phone must pair again. `--dry-run` only shows what it would delete. It also takes away what ran
+   for Izmir outside those folders:
+   - an [ntfy server](notifications.md) that Izmir started and that still runs (it normally stops with the
+     gateway);
+   - the `tailscale serve` entries that lead to Izmir's port and to Izmir's ntfy, and no other entry. Where
+     Tailscale allows that only to an administrator, purge prints the lines to run, e.g.
+     `tailscale serve --tcp=8790 off` and `tailscale serve --https=8443 off`.
 3. `hermes plugins remove izmir`.
+
+Not removed, because Izmir did not install them: the ntfy program and Tailscale.
 
 [← Docs index](../index.md)
