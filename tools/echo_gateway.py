@@ -27,6 +27,8 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="listening address (default 127.0.0.1)")
     parser.add_argument("--home", default="", help="Hermes home to use (default: a new temp folder)")
     parser.add_argument("--delay", type=float, default=1.5, help="seconds of 'typing' before each reply")
+    parser.add_argument("--pair-limit", type=int, default=0,
+                        help="pairing attempts allowed per minute (default: Izmir's own; test runs pair more often)")
     args = parser.parse_args()
 
     home = Path(args.home or tempfile.mkdtemp(prefix="izmir-echo-"))
@@ -46,6 +48,15 @@ def main() -> None:
     manager = get_plugin_manager()
     adapter = platform_registry.get("izmir").adapter_factory(
         PlatformConfig(enabled=True, extra={"host": args.host, "port": str(args.port)}))
+
+    if args.pair_limit:
+        # Izmir's server module as the plugin loader named it: raise its limit on pairing attempts.
+        servers = [m for m in list(sys.modules.values()) if getattr(m, "__file__", None)
+                   and Path(m.__file__).resolve() == PLUGIN_DIR / "server.py"]
+        if not servers:
+            raise SystemExit("--pair-limit: Izmir's server module is not loaded.")
+        for module in servers:
+            module.PAIR_LIMIT = (args.pair_limit, module.PAIR_LIMIT[1])
 
     async def echo(event) -> None:
         """Answer like a quick agent: typing, reply, statistics."""
