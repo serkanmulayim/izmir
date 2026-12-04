@@ -2701,3 +2701,212 @@ def test_gateway_setup_wizard_asks_about_ecc_only_phones(env, monkeypatch, capsy
     assert not store.ecc_only_allowed()
     out = run(True)
     assert store.ecc_only_allowed() and "can pair again" in out
+
+
+def _client(adapter):
+    """A new HTTP client for one app (each paired app signs with its own keys)."""
+    return httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False)
+
+
+def test_pairing_code_works_once_and_not_after_it_expires(env, monkeypatch, capsys):
+    """A pairing code pairs one device: a second use is refused, so is a code past its time, a changed request, and
+    a request sealed for another Izmir. A refused try gives the app no device id and no keys."""
+    registry, manager, _ = env
+    adapter = _adapter(registry, monkeypatch, [])
+    crypto = _crypto(adapter)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with _client(adapter) as h1, _client(adapter) as h2, _client(adapter) as h3, _client(adapter) as h4:
+                text = _pair_code(manager, capsys)
+                first = await _paired(h1, adapter, text, "first")
+                # The same code again, from another phone that saw the QR.
+                second = App(h2, crypto)
+                r = await second.pair(text, "second")
+                assert r.status_code == 403 and r.json()["error"]["code"] == "bad_code"
+                assert second.device_id == "" and not second.keks
+                assert (await h2.get("/v1/profiles")).status_code == 401  # it is not a device
+                assert (await first.send("default", uuid.uuid4().hex, "still paired")).status_code == 200
+                # A code past its time (5 minutes) is refused.
+                late = _pair_code(manager, capsys)
+                store = sys.modules[type(adapter).__module__.rsplit(".", 1)[0] + ".store"].devices_store()
+                with store._lock:
+                    store._db.execute("UPDATE pair_codes SET expires = ?", (time.time() - 1,))
+                    store._db.commit()
+                r = await App(h3, crypto).pair(late, "late")
+                assert r.status_code == 403 and r.json()["error"]["code"] == "bad_code"
+                # A request changed on the way does not open, and neither does one sealed for another Izmir's key.
+                fresh = _pair_code(manager, capsys)
+
+                def changed(body: dict) -> dict:
+                    """The request with one bit of its sealed part changed."""
+                    raw = bytearray(crypto.b64d(body["box"]))
+                    raw[20] ^= 1
+                    return {**body, "box": crypto.b64e(bytes(raw))}
+
+                r = await App(h3, crypto).pair(fresh, "changed", tamper=changed)
+                assert r.status_code == 400 and r.json()["error"]["code"] == "bad_pairing", r.text
+                other_izmir = ec.generate_private_key(ec.SECP256R1())
+                data = crypto.parse_pairing(_pair_code(manager, capsys))
+                forged = crypto.pairing_text(data["a"], data["c"], crypto.public_bytes(other_izmir), data["t"])
+                r = await App(h4, crypto).pair(forged, "another Izmir's key")
+                assert r.status_code == 400 and r.json()["error"]["code"] == "bad_pairing", r.text
+                # None of the refused tries left a device behind.
+                _cli(manager, izmir_cmd="devices")
+                listed = capsys.readouterr().out
+                assert "first" in listed and not any(n in listed for n in ("second", "late", "changed", "another"))
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+@pytest.mark.parametrize("post_quantum", [False, True])
+def test_pairing_again_and_revoking_the_old_device(env, monkeypatch, capsys, post_quantum):
+    """The same phone pairs again: it becomes a new device next to the old one, and both work until the old one is
+    revoked. From then on the old device is refused on every route, gets no new keys and cannot read what is
+    delivered, while the new device and one paired later read everything, old messages included."""
+    registry, manager, _ = env
+    adapter = _adapter(registry, monkeypatch, [])
+    crypto = _crypto(adapter)
+    if post_quantum and not crypto.pq_available():
+        pytest.skip("this Python has no ML-KEM or ML-DSA")
+    caps = list(crypto.PQ_CAPS) if post_quantum else None
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with _client(adapter) as h1, _client(adapter) as h2, _client(adapter) as h3:
+                old = App(h1, crypto, caps=caps)
+                assert (await old.pair(_pair_code(manager, capsys), "phone")).status_code == 200
+                assert old.pq == post_quantum
+                conv = uuid.uuid4().hex
+                assert (await old.send("default", conv, "before pairing again")).status_code == 200
+                r, file_id, file_key = await old.upload("default", conv, b"an old file")
+                assert r.status_code == 200
+                # Pairing again: new keys on the phone, a new device id, the same chats.
+                new = App(h2, crypto, caps=caps)
+                assert (await new.pair(_pair_code(manager, capsys), "phone")).status_code == 200
+                assert new.device_id != old.device_id and new.pq == post_quantum
+                assert new.current == old.current and new.keks == old.keks  # the same KEKs, delivered to other keys
+
+                async def texts(app) -> list:
+                    """The texts of the conversation as this device reads them."""
+                    events = (await app.sync("default"))["events"]
+                    return [e["data"]["body"]["text"] for e in events
+                            if e["kind"] == "message" and e["data"]["conversation_id"] == conv
+                            and e["data"]["type"] == "text"]
+
+                assert await texts(new) == ["before pairing again"]
+                # Until it is revoked, the old pairing keeps working.
+                assert (await old.send("default", conv, "old pairing still works")).status_code == 200
+                assert await texts(new) == ["before pairing again", "old pairing still works"]
+                # Revoking the old device: every route refuses it, with an answer signed by Izmir.
+                kek_before = old.current
+                _cli(manager, izmir_cmd="revoke", device_id=old.device_id[:8])
+                assert "Revoked 1 device(s)" in capsys.readouterr().out
+                refused = [await h1.get("/v1/profiles"), await h1.get("/v1/keys"),
+                           await h1.get("/v1/p/default/sync", params={"cursor": 0, "wait": 0}),
+                           await h1.get("/v1/p/default/commands"), await h1.get(f"/v1/p/default/files/{file_id}"),
+                           await old.send("default", conv, "from a revoked device"),
+                           await h1.patch("/v1/p/default", json={"name": "Taken over"}),
+                           await h1.delete(f"/v1/p/default/conversations/{conv}")]
+                assert [r.status_code for r in refused] == [401] * len(refused)
+                assert all(r.json()["error"]["code"] == "unauthorized" for r in refused)
+                # The new device goes on: a new KEK, and everything stored is delivered under it.
+                await new.refresh_keys()
+                assert new.current != kek_before
+                assert (await new.send("default", conv, "after the revoke")).status_code == 200
+                delivered = [e["data"] for e in (await new.http.get("/v1/p/default/sync", params={"cursor": 0, "wait": 0}))
+                             .json()["events"] if e["kind"] == "message" and e["data"]["conversation_id"] == conv]
+                assert delivered and all(m["enc"]["kek"] == new.current for m in delivered)
+                # What the revoked device holds opens none of it.
+                assert new.current not in old.keks
+                for m in delivered:
+                    with pytest.raises(crypto.CryptoError):
+                        old.open_message(m)
+                assert (await texts(new))[:2] == ["before pairing again", "old pairing still works"]
+                assert "after the revoke" in await texts(new) and "from a revoked device" not in await texts(new)
+                assert await new.download("default", file_id, file_key) == b"an old file"
+                # A device paired after the revoke reads the old messages too, and never gets the old KEK's use.
+                later = App(h3, crypto, caps=caps)
+                assert (await later.pair(_pair_code(manager, capsys), "tablet")).status_code == 200
+                assert later.current == new.current and await texts(later) == await texts(new)
+                # The revoked phone can come back only with a new code.
+                again = App(h1, crypto, caps=caps)
+                h1.auth = None
+                assert (await again.pair(_pair_code(manager, capsys), "phone")).status_code == 200
+                assert again.device_id not in (old.device_id, new.device_id) and await texts(again) == await texts(new)
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def test_profile_added_and_taken_away_while_devices_are_paired(env, monkeypatch, capsys):
+    """A profile that starts later appears for devices that are already paired, with the same pairing and keys;
+    when it stops it is gone, and when it starts again it is back with its chats."""
+    registry, manager, _ = env
+    main = _adapter(registry, monkeypatch, [])
+    factory = registry.get("izmir").adapter_factory
+    home = Path(os.environ["HERMES_HOME"])
+    work_home = home / "profiles" / "work"
+    work_home.mkdir(parents=True)
+    from gateway.config import PlatformConfig
+
+    def work_adapter():
+        """A new adapter of the work profile (built in that profile's home)."""
+        monkeypatch.setenv("HERMES_HOME", str(work_home))
+        monkeypatch.setenv("IZMIR_NAME", "Work")
+        try:
+            return factory(PlatformConfig(enabled=True, extra={"port": "0"}))
+        finally:
+            monkeypatch.setenv("HERMES_HOME", str(home))
+            monkeypatch.setenv("IZMIR_NAME", "Test Hermes")
+
+    async def flow():
+        assert await main.connect()
+        work = None
+        try:
+            async with _client(main) as h1, _client(main) as h2:
+                app = await _paired(h1, main, _pair_code(manager, capsys))
+
+                async def profiles(device) -> list:
+                    """Profile ids as a device lists them."""
+                    return [p["id"] for p in (await device.http.get("/v1/profiles")).json()["profiles"]]
+
+                assert await profiles(app) == ["default"]
+                assert (await h1.get("/v1/p/work/commands")).status_code == 404
+                # The profile starts: the paired device sees it and chats there with the keys it already has.
+                keks = dict(app.keks)
+                work = work_adapter()
+                assert await work.connect()
+                assert await profiles(app) == ["default", "work"]
+                conv = uuid.uuid4().hex
+                assert (await app.send("work", conv, "in the new profile")).status_code == 200
+                await app.refresh_keys()
+                assert app.keks == keks  # one set of keys for every profile
+                # Its chats are its own: the other profile does not list them.
+                assert [c["id"] for c in await app.conversations("work")] == [conv]
+                assert conv not in [c["id"] for c in await app.conversations("default")]
+                # A device paired now gets both profiles from one code.
+                other = await _paired(h2, main, _pair_code(manager, capsys), "second phone")
+                assert await profiles(other) == ["default", "work"]
+                assert [c["title"] for c in await other.conversations("work")] == ["in the new profile"]
+                # The profile stops: gone for both devices, its routes answer 404, the other profile goes on.
+                await work.disconnect()
+                assert await profiles(app) == ["default"] and await profiles(other) == ["default"]
+                assert (await app.send("work", conv, "to a stopped profile")).status_code == 404
+                assert (await app.send("default", uuid.uuid4().hex, "the other one works")).status_code == 200
+                # It starts again: back for both, with the chat it had.
+                work = work_adapter()
+                assert await work.connect()
+                assert await profiles(other) == ["default", "work"]
+                assert [c["id"] for c in await app.conversations("work")] == [conv]
+        finally:
+            if work is not None:
+                await work.disconnect()
+            await main.disconnect()
+
+    asyncio.run(flow())
