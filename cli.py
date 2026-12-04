@@ -260,10 +260,10 @@ def settle_ecc_only(allow: bool, confirm: Callable[[str], bool]) -> bool:
     shared = load_shared_config()
     if shared is None:
         raise SystemExit(f"izmir: run `{_cmd()} setup` first.")
-    if allow == shared["ecc_only"]:
+    if allow == shared["allow_ecc_only_phones"]:
         return allow
     if allow:
-        save_shared_config(shared["host"], shared["port"], ecc_only=True)
+        save_shared_config(shared["host"], shared["port"], allow_ecc_only_phones=True)
         print("  ✓ Phones that only support elliptic-curve cryptography can pair again.")
         return True
     if not crypto.pq_available():
@@ -279,7 +279,8 @@ def settle_ecc_only(allow: bool, confirm: Callable[[str], bool]) -> bool:
             if not confirm("  Revoke them and refuse such phones from now on?"):
                 print("  Nothing changed: phones that only support elliptic-curve cryptography stay allowed.")
                 return True
-        save_shared_config(shared["host"], shared["port"], ecc_only=False)  # first: nobody pairs this way meanwhile
+        # Saved first: nobody pairs this way meanwhile.
+        save_shared_config(shared["host"], shared["port"], allow_ecc_only_phones=False)
         for d in old:
             store.revoke_device(d["id"])
         if old:
@@ -293,7 +294,7 @@ def settle_ecc_only(allow: bool, confirm: Callable[[str], bool]) -> bool:
 
 def ecc_only_line() -> str:
     """The answer to the setup question "allow ECC-only phones?", for `status`."""
-    if (load_shared_config() or {}).get("ecc_only", True):
+    if (load_shared_config() or {}).get("allow_ecc_only_phones", True):
         return ("allowed: phones without post-quantum cryptography (below Android 17 or iOS 26) pair with P-256 "
                 f"only (change: {_cmd()} setup --no-ecc-only-phones)")
     if not crypto.pq_available():
@@ -657,7 +658,7 @@ def interactive_setup_all() -> None:
     shared = settle_shared(host, None, lambda q: True, app_address, route == "3")
     print_route_help(route, shared)
     print(f"\n{ECC_ONLY_HELP}")
-    allowed = load_shared_config()["ecc_only"]
+    allowed = load_shared_config()["allow_ecc_only_phones"]
     answer = _prompt(f"{ECC_ONLY_QUESTION} (y/n)", "y" if allowed else "n").lower()
     settle_ecc_only(not answer.startswith("n"), _ask)
     print(f"\nPairing passphrase (optional). {PASSPHRASE_HELP}")

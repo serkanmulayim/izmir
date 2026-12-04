@@ -779,7 +779,7 @@ def test_shared_settings_are_kept_unless_a_change_is_confirmed(env, monkeypatch,
     from importlib import import_module
     store = import_module(manager._cli_commands["izmir"]["handler_fn"].__module__.rsplit(".", 1)[0] + ".store")
     assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8790, "app_address": "",
-                                         "tls_proxy": False, "ecc_only": True}  # from the fixture
+                                         "tls_proxy": False, "allow_ecc_only_phones": True}  # from the fixture
     answers: list = []
     monkeypatch.setattr("builtins.input", lambda q: answers.append(q) or "n")
     _cli(manager, izmir_cmd="setup", port=8800, host=None, name="", yes=False, app_address=None)
@@ -790,7 +790,7 @@ def test_shared_settings_are_kept_unless_a_change_is_confirmed(env, monkeypatch,
     # No change asked: no question; the app address is saved without one and goes into the pairing text.
     _cli(manager, izmir_cmd="setup", port=None, host=None, name="", yes=False, app_address="192.168.1.30:8790")
     assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8800, "app_address": "192.168.1.30:8790",
-                                         "tls_proxy": False, "ecc_only": True}
+                                         "tls_proxy": False, "allow_ecc_only_phones": True}
     _cli(manager, izmir_cmd="status")
     out = capsys.readouterr().out
     assert "127.0.0.1:8800" in out and "192.168.1.30:8790" in out
@@ -1043,6 +1043,85 @@ def test_files_from_the_app(env, monkeypatch, capsys):
                 again = await http.post("/v1/p/default/files", params={"conversation_id": conv, "id": file_id},
                                         content=b"y" * 100)
                 assert again.status_code == 409
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
+
+
+def test_voice_message_becomes_the_users_text(env, monkeypatch, capsys):
+    """Hermes's echo of what it heard (🎙️ "…") turns the user's voice message into a message of type transcript
+    with the same id; the recording is deleted on Izmir; the chat is named after the words. An echo with no voice
+    message waiting, and any other text, stay messages from Hermes."""
+    registry, manager, _ = env
+    received: list = []
+    adapter = _adapter(registry, monkeypatch, received)
+    text = _pair_code(manager, capsys)
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{adapter.port}", timeout=10, verify=False) as http:
+                app = await _paired(http, adapter, text)
+                conv, ogg = uuid.uuid4().hex, b"OggS" + b"\0" * 100
+
+                async def voice(name: str) -> tuple[str, str, bytes]:
+                    """Send one voice message; returns (message id, file id, file key) once Hermes has it."""
+                    count = len(received)
+                    _, file_id, key = await app.upload("default", conv, ogg)
+                    sent = await app.send_file("default", conv, file_id, key, name, "audio/ogg", len(ogg), voice=True)
+                    assert sent.status_code == 200 and sent.json()["message"]["type"] == "file"
+                    await _wait_for(lambda: len(received) > count)
+                    return sent.json()["message"]["id"], file_id, key
+
+                first, first_file, first_key = await voice("voice-1.ogg")
+                second, second_file, second_key = await voice("voice-2.ogg")
+                assert (await app.conversations("default"))[0]["title"] == "voice-1.ogg"
+                blobs = adapter._store.files_dir
+                assert (blobs / first_file).exists() and (blobs / second_file).exists()
+
+                # Another message from Hermes may come first; the echo goes to the voice message waiting longest.
+                assert (await adapter.send(conv, "A hint from Hermes")).success
+                echo = await adapter.send(conv, '\U0001F399\uFE0F "What is the weather\nin Izmir?"')
+                assert echo.success and echo.message_id == first
+                events = (await app.sync("default"))["events"]
+                versions = [e["data"] for e in events if e["kind"] == "message" and e["data"]["id"] == first]
+                assert [v["type"] for v in versions] == ["file", "transcript"]  # the same id, sent again
+                assert versions[1]["sender"] == "user" and versions[1]["created"] == versions[0]["created"]
+                assert versions[1]["body"] == {"text": "What is the weather\nin Izmir?"}
+                page = (await http.get(f"/v1/p/default/conversations/{conv}/messages")).json()["messages"]
+                assert {m["id"]: m["type"] for m in page}[first] == "transcript"
+                assert not any(e["kind"] == "message" and e["data"]["sender"] == "agent"
+                               and "weather" in str(e["data"]["body"]) for e in events)  # no message from Hermes
+                assert (await app.conversations("default"))[0]["title"] == "What is the weather in Izmir?"
+
+                # The recording is gone on Izmir; the second one is still there.
+                assert not (blobs / first_file).exists() and adapter._store.file(first_file) is None
+                assert (await http.get(f"/v1/p/default/files/{first_file}")).status_code == 404
+                assert await app.download("default", second_file, second_key) == ogg
+
+                # The next echo (here in the form one language uses) goes to the second voice message.
+                assert (await adapter.send(conv, "\U0001F399\uFE0F \u00ABSecond\u00BB")).message_id == second
+                assert not (blobs / second_file).exists()
+                assert (await app.conversations("default"))[0]["title"] == "What is the weather in Izmir?"  # kept
+
+                # No voice message is waiting: the same form is an ordinary message from Hermes, like any text.
+                plain = await adapter.send(conv, '\U0001F399\uFE0F "not a transcript"')
+                assert plain.success and plain.message_id not in (first, second)
+                events = (await app.sync("default"))["events"]
+                texts = [e["data"]["body"]["text"] for e in events if e["kind"] == "message"
+                         and e["data"]["sender"] == "agent" and e["data"]["type"] == "text"]
+                assert texts == ["A hint from Hermes", '\U0001F399\uFE0F "not a transcript"']
+
+                # A voice message that got no echo in time stays a recording; the echo goes to a newer one.
+                stale, stale_file, _ = await voice("voice-3.ogg")
+                adapter._voice_waiting[conv] = [(stale, time.monotonic() - 10_000)]
+                fresh, _, _ = await voice("voice-4.ogg")
+                assert (await adapter.send(conv, '\U0001F399\uFE0F "fresh"')).message_id == fresh
+                assert (blobs / stale_file).exists()
+                types = {m["id"]: m["type"] for m in
+                         (await http.get(f"/v1/p/default/conversations/{conv}/messages")).json()["messages"]}
+                assert types[stale] == "file" and types[fresh] == "transcript"
         finally:
             await adapter.disconnect()
 
@@ -1517,7 +1596,7 @@ def test_https_proxy_route(env, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "must pair again" in out
     assert store.load_shared_config() == {"host": "127.0.0.1", "port": 8790, "app_address": "192.168.1.30:8790",
-                                          "tls_proxy": False, "ecc_only": True}
+                                          "tls_proxy": False, "allow_ecc_only_phones": True}
 
 
 def test_setup_routes(env, monkeypatch, capsys):
@@ -1543,7 +1622,7 @@ def test_setup_routes(env, monkeypatch, capsys):
     # 2) Directly: all interfaces, this machine's LAN IP suggested (Enter takes it), certificate pinning.
     out, shared = run("2", "", "")
     assert shared == {"host": "0.0.0.0", "port": 8790, "app_address": "192.168.1.20:8790", "tls_proxy": False,
-                      "ecc_only": True}
+                      "allow_ecc_only_phones": True}
     assert "certificate pinning" in out and "all of this machine's networks" in out and "Note:" not in out
     out, shared = run("", "", "")  # a re-run keeps route and address
     assert shared["host"] == "0.0.0.0" and shared["app_address"] == "192.168.1.20:8790"
@@ -1560,7 +1639,7 @@ def test_setup_routes(env, monkeypatch, capsys):
     for address in ("my-hermes:8790", "192.168.1.30:8790"):
         out, shared = run("1", address, "")
         assert "Note:" not in out and shared == {"host": "127.0.0.1", "port": 8790, "app_address": address,
-                                                 "tls_proxy": False, "ecc_only": True}
+                                                 "tls_proxy": False, "allow_ecc_only_phones": True}
         assert "tailscale serve --bg --tcp=8790" in out and "ssh -N -g -L 8790:127.0.0.1:8790" in out
     # An address that can't be resolved now is not judged.
     out, shared = run("2", "offline:8790", "")
@@ -1575,7 +1654,7 @@ def test_setup_routes(env, monkeypatch, capsys):
     assert "Hermes runs in a container" not in out and "192.168.1.30 is not this machine's address" in out
     # 3) HTTPS proxy: 127.0.0.1, port 443 added, public certificate, re-pairing said.
     out, shared = run("3", "izmir.example.com", "")
-    assert shared == {"host": "127.0.0.1", "port": 8790, "app_address": "izmir.example.com:443", "tls_proxy": True, "ecc_only": True}
+    assert shared == {"host": "127.0.0.1", "port": 8790, "app_address": "izmir.example.com:443", "tls_proxy": True, "allow_ecc_only_phones": True}
     assert "public certificate authorities" in out and "must pair again" in out and "originServerName" in out
 
 
@@ -2467,7 +2546,7 @@ def test_setting_that_refuses_ecc_only_phones(env, monkeypatch, capsys, caplog):
                 assert "Revoked 2 device(s)" in out and "locked again with the new key" in out
                 assert "Only phones with post-quantum cryptography (PQC) can pair now" in out
                 assert not store.ecc_only_allowed()
-                assert json.loads((store.deployment_dir() / "config.json").read_text())["ecc_only"] is False
+                assert json.loads((store.deployment_dir() / "config.json").read_text())["allow_ecc_only_phones"] is False
                 assert (await h1.get("/v1/profiles")).status_code == 401
                 assert (await h2.get("/v1/profiles")).status_code == 401
                 assert adapter._keys.ecc_only_devices() == []
@@ -2579,9 +2658,9 @@ def test_setting_that_refuses_ecc_only_phones(env, monkeypatch, capsys, caplog):
     # A config file from before the setting has no entry: such phones are allowed.
     path = store.deployment_dir() / "config.json"
     data = json.loads(path.read_text())
-    del data["ecc_only"]
+    del data["allow_ecc_only_phones"]
     path.write_text(json.dumps(data))
-    assert store.ecc_only_allowed() and store.load_shared_config()["ecc_only"] is True
+    assert store.ecc_only_allowed() and store.load_shared_config()["allow_ecc_only_phones"] is True
     store.save_shared_config(data["host"], data["port"], app_address="x:1")  # another setting keeps it
     assert store.ecc_only_allowed()
 

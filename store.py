@@ -219,40 +219,41 @@ def relock_all(devices: "Store") -> dict[str, int]:
 
 
 def load_shared_config() -> Optional[dict[str, Any]]:
-    """The deployment-wide settings {host, port, app_address, tls_proxy, ecc_only}, or None if not set up yet.
-    ``ecc_only``: phones that pair with P-256 only are allowed (the default)."""
+    """The deployment-wide settings {host, port, app_address, tls_proxy, allow_ecc_only_phones}, or None if not
+    set up yet.
+    ``allow_ecc_only_phones``: phones that pair with P-256 only are allowed (the default)."""
     path = deployment_dir() / "config.json"
     try:
         data = json.loads(path.read_text())
         return {"host": str(data["host"]), "port": int(data["port"]),
                 "app_address": str(data.get("app_address") or ""), "tls_proxy": bool(data.get("tls_proxy", False)),
-                "ecc_only": bool(data.get("ecc_only", True))}
+                "allow_ecc_only_phones": bool(data.get("allow_ecc_only_phones", True))}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
 def save_shared_config(host: str, port: int, app_address: Optional[str] = None,
-                       tls_proxy: Optional[bool] = None, ecc_only: Optional[bool] = None) -> None:
-    """Write the deployment-wide settings (used by every profile); ``app_address``, ``tls_proxy`` or ``ecc_only``
-    None keeps the saved value. ``tls_proxy``: HTTPS ends at a proxy (e.g. Cloudflare Tunnel) that forwards to
-    Izmir. ``ecc_only``: phones that pair with P-256 only are allowed."""
+                       tls_proxy: Optional[bool] = None, allow_ecc_only_phones: Optional[bool] = None) -> None:
+    """Write the deployment-wide settings (used by every profile); ``app_address``, ``tls_proxy`` or
+    ``allow_ecc_only_phones`` None keeps the saved value. ``tls_proxy``: HTTPS ends at a proxy (e.g. Cloudflare Tunnel) that forwards to
+    Izmir. ``allow_ecc_only_phones``: phones that pair with P-256 only are allowed."""
     path = deployment_dir() / "config.json"
     saved = load_shared_config() or {}
     if app_address is None:
         app_address = saved.get("app_address", "")
     if tls_proxy is None:
         tls_proxy = saved.get("tls_proxy", False)
-    if ecc_only is None:
-        ecc_only = saved.get("ecc_only", True)
+    if allow_ecc_only_phones is None:
+        allow_ecc_only_phones = saved.get("allow_ecc_only_phones", True)
     path.write_text(json.dumps({"host": host, "port": port, "app_address": app_address, "tls_proxy": tls_proxy,
-                                "ecc_only": ecc_only}, indent=2) + "\n")
+                                "allow_ecc_only_phones": allow_ecc_only_phones}, indent=2) + "\n")
     path.chmod(0o600)
 
 
 def ecc_only_allowed() -> bool:
     """Whether phones that support only elliptic-curve cryptography (P-256, no post-quantum part) may pair; the
     setup question, yes unless it was answered with no. Read each time, so a change applies without a restart."""
-    return (load_shared_config() or {}).get("ecc_only", True)
+    return (load_shared_config() or {}).get("allow_ecc_only_phones", True)
 
 
 def load_passphrase() -> Optional[tuple[bytes, bytes]]:
@@ -611,6 +612,47 @@ class Store:
             self._db.execute("UPDATE messages SET body = ? WHERE id = ?", (sealed, message_id))
             message = _message_out(self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
             self._event("message", message)
+        return message
+
+    def voice_to_transcript(self, message_id: str, text: str) -> Optional[dict[str, Any]]:
+        """Turn a user's voice message into its transcript: the message becomes type ``transcript`` with the text
+        (same id, sender and time), the new version is logged for sync, and the recording kept here is deleted. A
+        chat still titled with the recording's file name gets the text as its title. None if ``message_id`` is not
+        a user's voice message (then nothing changes)."""
+        with self._sealing():
+            row = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            if row is None or row["sender"] != "user" or row["type"] != "file":
+                return None
+            chat_id = row["conversation_id"]
+            try:
+                old = self.open_body(chat_id, message_id, "user", "file", json.loads(row["body"]))
+            except (crypto.CryptoError, ValueError):
+                return None
+            if not old.get("voice"):
+                return None
+            sealed = self._seal_body(chat_id, message_id, "user", "transcript", {"text": text})
+            self._db.execute("UPDATE messages SET type = 'transcript', body = ? WHERE id = ?", (sealed, message_id))
+            message = _message_out(self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
+            self._event("message", message)
+            # The chat was named after the recording (its first message): name it after the words instead.
+            chat = self._db.execute("SELECT * FROM conversations WHERE id = ?", (chat_id,)).fetchone()
+            named_after_file = " ".join(str(old.get("name") or "").split())[:TITLE_LEN]
+            title = " ".join(text.split())[:TITLE_LEN]
+            if chat is not None and title and named_after_file:
+                try:
+                    current = self.open_title(chat_id, json.loads(chat["title"]))
+                except (crypto.CryptoError, ValueError):
+                    current = None
+                if current == named_after_file:
+                    self._db.execute("UPDATE conversations SET title = ? WHERE id = ?",
+                                     (self._seal_title(chat_id, title), chat_id))
+                    self._event("conversation", self._conversation_out(
+                        self._db.execute("SELECT * FROM conversations WHERE id = ?", (chat_id,)).fetchone()))
+            file_id = str(old.get("file_id") or "")
+            stored = self._db.execute("SELECT path FROM files WHERE id = ?", (file_id,)).fetchone()
+            self._db.execute("DELETE FROM files WHERE id = ?", (file_id,))
+        if stored is not None:
+            Path(stored["path"]).unlink(missing_ok=True)
         return message
 
     def message_wire(self, message_id: str) -> Optional[dict[str, Any]]:

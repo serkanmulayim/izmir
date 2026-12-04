@@ -38,7 +38,7 @@ def interactive_setup() -> None:
                             port or (shared or {}).get("port", DEFAULT_PORT))
     settle_shared(host, port, confirm=lambda _q: True, app_address=app_address)  # change confirmed above
     print("  " + ECC_ONLY_HELP.replace("\n", "\n  "))
-    allowed = load_shared_config()["ecc_only"]
+    allowed = load_shared_config()["allow_ecc_only_phones"]
     settle_ecc_only(prompt_yes_no(f"  {ECC_ONLY_QUESTION}", allowed), lambda q: prompt_yes_no(q, False))
     name = prompt("  Name of this profile in the app (empty = profile name)", "").strip()
     save_env_values(**profile_values(name))
