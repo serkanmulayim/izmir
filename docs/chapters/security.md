@@ -131,15 +131,16 @@ Content itself is AES-256-GCM in both modes; a quantum computer leaves AES-256 a
 
 ## 3. Keys
 
-Keys of every deployment:
+Keys of every deployment. "Izmir" as the place means a file in Izmir's data folder (`plugin-data/izmir`) on the
+machine that runs Hermes:
 
 | Key | Where | Purpose |
 |---|---|---|
-| Master key | `master.key` on the Hermes machine | Seals the KEKs in `deployment.db` |
-| Pairing key (P-256) | `server_key.pem` on the Hermes machine; public half in each QR | Authenticates Izmir during pairing; signs every response |
-| TLS certificate | `tls.pem` on the Hermes machine; its fingerprint in each QR | HTTPS for every request (on the proxy route, from the proxy to Izmir) |
+| Master key | Izmir (`master.key`) | Seals the KEKs in `deployment.db` |
+| Pairing key (P-256) | Izmir (`server_key.pem`); public half in each QR | Authenticates Izmir during pairing; signs every response |
+| TLS certificate | Izmir (`tls.pem`); its fingerprint in each QR | HTTPS for every request (on the proxy route, from the proxy to Izmir) |
 | Device keys (P-256) | The app's hardware key store; Izmir keeps the public halves | Agreement key: receives KEKs. Signing key: signs every request |
-| Passphrase key | `passphrase.json` on the Hermes machine (only the salt and the derived key) | Mixed into the pairing keys, when a passphrase is set |
+| Passphrase key | Izmir (`passphrase.json`: only the salt and the derived key) | Mixed into the pairing keys, when a passphrase is set |
 | KEKs | Izmir (sealed) and every paired app | Wrap the per-message DEKs |
 | DEK / file key | Inside each envelope / message | Encrypts one message, title or file |
 
@@ -147,8 +148,8 @@ Added for [post-quantum mode](encryption-and-pairing-protocol.md#the-two-modes) 
 
 | Key | Where | Purpose |
 |---|---|---|
-| Izmir's ML-KEM-1024 key | `server_mlkem.key` on the Hermes machine (mode 0600, created on first use); a fingerprint of both public keys in each QR | Second secret of pairing |
-| Izmir's ML-DSA-87 key | `server_mldsa.key` on the Hermes machine (mode 0600, created on first use) | Second signature on responses to post-quantum devices |
+| Izmir's ML-KEM-1024 key | Izmir (`server_mlkem.key`) (mode 0600, created on first use); a fingerprint of both public keys in each QR | Second secret of pairing |
+| Izmir's ML-DSA-87 key | Izmir (`server_mldsa.key`) (mode 0600, created on first use) | Second signature on responses to post-quantum devices |
 | Device ML-KEM-1024 key | iOS: Secure Enclave. Android: in the app's data, encrypted by a hardware-held AES key (Android has no ML-KEM) | Second secret of every KEK delivery |
 | Device ML-DSA-87 key | iOS: Secure Enclave. Android: the Keystore where its hardware supports ML-DSA, otherwise stored like the ML-KEM key (the app's Settings says which) | Second signature on every request |
 

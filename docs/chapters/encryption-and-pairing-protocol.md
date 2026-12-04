@@ -60,7 +60,8 @@ Rules that hold across the modes:
 
 All encryption is AES-256-GCM. In [P-256 mode](#the-two-modes) all public-key operations use the P-256 elliptic
 curve (ECDH for key agreement, ECDSA with SHA-256 for signatures), and HKDF is HKDF-SHA256 with salt `izmir/v1`
-and a 32-byte output. These keys exist in both modes:
+and a 32-byte output. These keys exist in both modes. "Held by Izmir" means a file in Izmir's data folder
+(`plugin-data/izmir`) on the machine that runs Hermes; "held by the app" means on the phone.
 
 | Key | Type | Held by | Purpose |
 |---|---|---|---|
@@ -70,10 +71,12 @@ and a 32-byte output. These keys exist in both modes:
 | **KEK** (key encryption key) | 256-bit random key | Izmir (sealed with the master key) and every paired app | Wraps DEKs. The newest is used for new items; an older one is retired once nothing is locked with it: kept by Izmir, no longer handed out ([rotation](#7-key-rotation)); each has a 16-hex-character id |
 | **DEK** (data encryption key) | 256-bit random key, one per message or title | Inside each envelope, wrapped with a KEK | Encrypts one message body or title |
 | **File key** | 256-bit random key, one per file | Inside the encrypted message that announces the file | Encrypts one file |
-| **Master key** | 256-bit random key | Only the Hermes machine (`master.key`) | Seals the KEKs stored in `deployment.db` |
+| **Master key** | 256-bit random key | Izmir only (`master.key`); it is never sent anywhere | Seals the KEKs stored in `deployment.db` |
 | **One-time keys** `e`, `s`, `x` | P-256 key pairs, used once | `e`: the app; `s`, `x`: Izmir. The private half is discarded after one use; the **public** half travels as `epk` | Pairing (`e`, `s`) and KEK delivery (`x`) |
 
 The private halves of the agreement and signing keys never leave the app's hardware.
+[Post-quantum mode](#keys-in-post-quantum-mode) adds an ML-KEM and an ML-DSA key next to the pairing, agreement
+and signing keys; the other keys are the same in both modes.
 
 ### Keys in post-quantum mode
 
@@ -82,26 +85,35 @@ salt `izmir/v2` and a 32-byte output. ML-KEM is a key encapsulation mechanism: *
 gives a 32-byte secret and a ciphertext, and only the private key gets the same secret back from the ciphertext
 (**decapsulating**).
 
-| Key | Type | Held by | Purpose |
-|---|---|---|---|
-| **Izmir's ML-KEM key** | ML-KEM-1024 key pair, long-term | Izmir (`server_mlkem.key`); public half from `GET /v1/pq-keys` | Second secret of the pairing request |
-| **Izmir's ML-DSA key** | ML-DSA-87 key pair, long-term | Izmir (`server_mldsa.key`); public half from `GET /v1/pq-keys` | Second signature on every response to a post-quantum device |
-| **Device ML-KEM key** | ML-KEM-1024 key pair, long-term, one per app | iOS: Secure Enclave. Android: software key, stored encrypted by a hardware-held AES key (Android has no ML-KEM). Izmir keeps the **public** half | Second secret of every KEK delivery |
-| **Device ML-DSA key** | ML-DSA-87 key pair, long-term, one per app | iOS: Secure Enclave. Android: the Keystore where its hardware supports ML-DSA, otherwise stored like the ML-KEM key. Izmir keeps the **public** half | Second signature on every request |
-| **One-time ML-KEM key** `m` | ML-KEM-1024 key pair, used once | The app; the public half travels as `pq.epk` | Second secret of the pairing response |
+Each added key is used together with a P-256 key from the table above (column "Used together with"), never
+instead of it.
+
+| Key | Type | Used together with | Held by | Purpose |
+|---|---|---|---|---|
+| **Izmir's ML-KEM key** | ML-KEM-1024 key pair, long-term | Pairing key | Izmir (`server_mlkem.key`); public half from `GET /v1/pq-keys` | Second secret of the pairing request |
+| **Izmir's ML-DSA key** | ML-DSA-87 key pair, long-term | Pairing key | Izmir (`server_mldsa.key`); public half from `GET /v1/pq-keys` | Second signature on every response to a post-quantum device |
+| **Device ML-KEM key** | ML-KEM-1024 key pair, long-term, one per app | Agreement key | iOS: Secure Enclave. Android: software key, stored encrypted by a hardware-held AES key (Android has no ML-KEM). Izmir keeps the **public** half | Second secret of every KEK delivery |
+| **Device ML-DSA key** | ML-DSA-87 key pair, long-term, one per app | Signing key | iOS: Secure Enclave. Android: the Keystore where its hardware supports ML-DSA, otherwise stored like the ML-KEM key. Izmir keeps the **public** half | Second signature on every request |
+| **One-time ML-KEM key** `m` | ML-KEM-1024 key pair, used once | One-time keys `e` and `s` | The app; the public half travels as `pq.epk` | Second secret of the pairing response |
 
 Public key sizes: ML-KEM-1024 1568 bytes (ciphertext 1568 bytes), ML-DSA-87 2592 bytes (signature 4627 bytes).
 The QR carries a 48-byte **fingerprint** of Izmir's two keys instead of the keys:
 `SHA-384(ML-KEM public key ‖ ML-DSA public key)`.
 
+The diagram shows what each key does. The keys marked "post-quantum mode" are used together with the P-256 key
+next to them, never instead of it.
+
 ```mermaid
 flowchart LR
-    M["Master key<br/>(Hermes machine only)"] -- "seals at rest" --> K["KEKs"]
-    A["Agreement key<br/>(app hardware)"] -- "receives (ECIES)" --> K
+    M["Master key<br/>(Izmir only)"] -- "seals at rest" --> K["KEKs"]
+    A["Agreement key, P-256<br/>(app hardware)"] -- "receives" --> K
+    AK["Device ML-KEM key<br/>(post-quantum mode)"] -- "receives, together with<br/>the agreement key" --> K
     K -- "wraps" --> E["DEK / file key<br/>(one per item)"]
     E -- "encrypts" --> C["Message body, title, file"]
-    S["Signing key<br/>(app hardware)"] -- "signs" --> Q["Every request"]
-    P["Pairing key<br/>(Izmir)"] -- "signs" --> R["Every response"]
+    S["Signing key, P-256<br/>(app hardware)"] -- "signs" --> Q["Every request"]
+    SD["Device ML-DSA key<br/>(post-quantum mode)"] -- "also signs" --> Q
+    P["Pairing key, P-256<br/>(Izmir)"] -- "signs" --> R["Every response"]
+    PD["Izmir's ML-DSA key<br/>(post-quantum mode)"] -- "also signs" --> R
 ```
 
 ## 3. Encryption
@@ -178,7 +190,7 @@ refuses the QR and asks for an update. A Hermes without the algorithms prints th
 
 | Name | What it is |
 |---|---|
-| `k` | Izmir's pairing public key (from the QR); its private half stays on the Hermes machine |
+| `k` | Izmir's pairing public key (from the QR); its private half stays with Izmir |
 | `e` | the app's one-time key pair; its private half stays in the app and is discarded after pairing |
 | `s` | Izmir's one-time key pair; its private half is discarded after the response |
 | `epk` | a one-time **public** key on the wire: `e`'s in the request, `s`'s in the response |
