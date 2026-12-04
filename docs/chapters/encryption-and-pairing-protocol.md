@@ -170,8 +170,8 @@ text is pasted into it. The content is `izmir1.` + base64url of these bytes:
 | 0 or 48 | fingerprint of Izmir's post-quantum keys ([keys](#keys-in-post-quantum-mode)), present only with bit 2 |
 
 Every QR carries all three: the P-256 pairing key itself, the certificate hash and the fingerprint. A capable
-phone uses all three; another phone uses the first two and ignores the third. An app version from before bit 2
-(Purpie 0.0.1) refuses the QR and asks for an update. A Hermes without the algorithms prints the QR without bit
+phone uses all three; another phone uses the first two and ignores the third. An app build from before bit 2
+refuses the QR and asks for an update. A Hermes without the algorithms prints the QR without bit
 2 and the fingerprint.
 
 ### Names used in pairing
@@ -425,7 +425,7 @@ master key, and is not sent to any device.
 | When is a KEK retired? | When no envelope in any profile names it. The count is made while a lock file (`keys.lock`) keeps every process from sealing. If an item cannot be opened, its KEK stays handed out and the command says so |
 | Why keep retired KEKs? | A backup of `chats.db` from before a rotation still opens. A device that has not fetched the new KEK yet can still send a message sealed with the old one |
 | How do apps learn of it? | One `keys` [sync event](api.md#4-sync) per profile names the new KEK id. Re-locked items send no event; an app's cache keeps opening with the KEKs the app already has |
-| Do older apps work? | Yes, from Purpie 0.0.1: the envelope format is unchanged |
+| Do older apps work? | Yes: the envelope format is unchanged |
 | How many are kept? | `hermes izmir status` shows it |
 
 **Limits.**

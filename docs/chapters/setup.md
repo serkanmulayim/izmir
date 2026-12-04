@@ -80,7 +80,7 @@ supports ([the two modes](encryption-and-pairing-protocol.md#the-two-modes)):
 |---|---|
 | Android 17 or newer, iOS 26 or newer, current app | ML-KEM-1024 and ML-DSA-87 next to P-256 (post-quantum mode) |
 | An older system | P-256, from the same QR; the app says that the pairing is not post-quantum |
-| Purpie 0.0.1 | cannot read the new QR: update the app |
+| An app build from before post-quantum pairing | cannot read the new QR: update the app |
 
 - `hermes izmir devices` shows each phone's mode; `hermes izmir status` shows whether this Hermes can do it.
 - A phone paired with P-256 stays that way until it pairs again (in the app: Settings, the Hermes, Pair again);
