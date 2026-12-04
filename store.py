@@ -42,8 +42,11 @@ CREATE TABLE IF NOT EXISTS nonces (
     nonce TEXT PRIMARY KEY, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS pair_codes (
     code_hash TEXT PRIMARY KEY, expires REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS notify_topics (
+    device_id TEXT PRIMARY KEY, topic TEXT NOT NULL UNIQUE, client TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '', created REAL NOT NULL);
 """
-_DEPLOYMENT_TABLES = ("devices", "nonces", "pair_codes", "keks")  # tables that belong only in deployment.db
+_DEPLOYMENT_TABLES = ("devices", "nonces", "pair_codes", "keks", "notify_topics")  # tables that belong only in deployment.db
 
 # chats.db: one profile's conversations, messages, files and sync log.
 _CHATS_SCHEMA = """
@@ -428,13 +431,43 @@ class Store:
         return [d for d in self.devices() if not d["revoked"] and not d["pq"] and d["paired"]]
 
     def revoke_device(self, device_id_prefix: str) -> int:
-        """Revoke devices whose id starts with the given prefix and start a new KEK; returns how many."""
+        """Revoke devices whose id starts with the given prefix and start a new KEK; returns how many. A revoked
+        device's notification topic is forgotten: nothing is posted to it any more."""
         with self._lock:
             cur = self._db.execute("UPDATE devices SET revoked = 1 WHERE id LIKE ? AND revoked = 0",
                                    (device_id_prefix + "%",))
+            self._db.execute("DELETE FROM notify_topics WHERE device_id IN (SELECT id FROM devices WHERE revoked = 1)")
         if cur.rowcount:
             self.keyring.rotate()  # the revoked device cannot read anything new, even if it gets the ciphertext
         return cur.rowcount
+
+    # -- notification topics (one per phone that turned its notifications on) -----
+
+    def set_notify_topic(self, device_id: str, topic: str, client: str, platform: str) -> dict[str, Any]:
+        """Give a device its notification topic, or update client and platform when it has one; returns its row
+        {device_id, topic, client, platform}. The topic of a device never changes while it has one."""
+        with self._lock:
+            self._db.execute("INSERT INTO notify_topics (device_id, topic, client, platform, created) "
+                             "VALUES (?, ?, ?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET client = excluded.client, "
+                             "platform = excluded.platform", (device_id, topic, client, platform, time.time()))
+        return self.notify_topic(device_id)
+
+    def notify_topic(self, device_id: str) -> Optional[dict[str, Any]]:
+        """A device's notification topic row, or None when its notifications are off."""
+        row = self._db.execute("SELECT device_id, topic, client, platform FROM notify_topics WHERE device_id = ?",
+                               (device_id,)).fetchone()
+        return dict(row) if row else None
+
+    def drop_notify_topic(self, device_id: str) -> bool:
+        """Forget a device's notification topic; returns whether it had one."""
+        with self._lock:
+            return self._db.execute("DELETE FROM notify_topics WHERE device_id = ?", (device_id,)).rowcount > 0
+
+    def notify_topics(self) -> list[dict[str, Any]]:
+        """The topics of every device that is paired and not revoked: [{device_id, topic, client, platform}]."""
+        rows = self._db.execute("SELECT t.device_id, t.topic, t.client, t.platform FROM notify_topics t JOIN devices d "
+                                "ON d.id = t.device_id WHERE d.revoked = 0 ORDER BY t.created")
+        return [dict(r) for r in rows]
 
     # -- conversations and messages ----------------------------------------------
 

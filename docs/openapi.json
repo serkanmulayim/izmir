@@ -248,6 +248,285 @@
         ]
       }
     },
+    "/v1/notifications": {
+      "put": {
+        "operationId": "notifications_on",
+        "summary": "This phone turns its notifications through ntfy on (experimental): it gets what its ntfy app subscribes to, the server's address and this phone's own topic. Repeating it returns the same topic. Error code: notifications_off (this Hermes has them off)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/SignaturePq"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Notifications"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
+              }
+            }
+          },
+          "400": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationsOn"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "notifications_off",
+        "summary": "This phone turns its notifications off: Izmir forgets its topic and posts nothing to it any more",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/SignaturePq"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Notifications"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
+    "/v1/notifications/test": {
+      "post": {
+        "operationId": "notifications_test",
+        "summary": "Post the normal fixed notification to this phone's own topic now; at most one per minute. Error codes: notifications_off (this phone has them off), rate_limited",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Protocol"
+          },
+          {
+            "$ref": "#/components/parameters/Device"
+          },
+          {
+            "$ref": "#/components/parameters/Time"
+          },
+          {
+            "$ref": "#/components/parameters/Nonce"
+          },
+          {
+            "$ref": "#/components/parameters/Signature"
+          },
+          {
+            "$ref": "#/components/parameters/SignaturePq"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationsTest"
+                }
+              }
+            },
+            "headers": {
+              "X-Izmir-Signature": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
+              },
+              "X-Izmir-Signature-PQ": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
+              }
+            }
+          },
+          "401": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error (see the API errors)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "izmirSignature": []
+          }
+        ]
+      }
+    },
     "/v1/keys": {
       "get": {
         "operationId": "keys",
@@ -567,96 +846,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Commands"
-                }
-              }
-            },
-            "headers": {
-              "X-Izmir-Signature": {
-                "schema": {
-                  "type": "string"
-                },
-                "description": "ECDSA by Izmir's pairing key over izmir/v1|resp|request nonce|status|body hash (to a post-quantum device: over izmir/v2|resp|…, with a SHA-384 body hash)"
-              },
-              "X-Izmir-Signature-PQ": {
-                "schema": {
-                  "type": "string"
-                },
-                "description": "To a post-quantum device only: ML-DSA-87 by Izmir's ML-DSA key over the same izmir/v2|resp|… string"
-              }
-            }
-          },
-          "401": {
-            "description": "Error (see the API errors)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Error (see the API errors)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "426": {
-            "description": "Error (see the API errors)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "izmirSignature": []
-          }
-        ]
-      }
-    },
-    "/v1/p/{profile}/notifications": {
-      "get": {
-        "operationId": "notifications",
-        "summary": "What the phone's ntfy app subscribes to for this profile's notifications; ntfy is null when they are off",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/Protocol"
-          },
-          {
-            "$ref": "#/components/parameters/Device"
-          },
-          {
-            "$ref": "#/components/parameters/Time"
-          },
-          {
-            "$ref": "#/components/parameters/Nonce"
-          },
-          {
-            "$ref": "#/components/parameters/Signature"
-          },
-          {
-            "$ref": "#/components/parameters/SignaturePq"
-          },
-          {
-            "$ref": "#/components/parameters/profile"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Notifications"
                 }
               }
             },
@@ -1935,10 +2124,6 @@
           },
           "voice": {
             "type": "boolean"
-          },
-          "ntfy": {
-            "type": "boolean",
-            "description": "this profile sends ntfy notifications"
           }
         },
         "required": [
@@ -1951,24 +2136,33 @@
         "properties": {
           "url": {
             "type": "string",
-            "description": "the ntfy server as phones reach it"
+            "description": "the ntfy server as phones reach it: https://<Tailscale name>:<port>"
           },
           "topic": {
-            "type": "string"
-          },
-          "user": {
             "type": "string",
-            "description": "the phones' read-only ntfy account; empty when there is none"
-          },
-          "password": {
-            "type": "string"
+            "description": "this phone's own topic: izmir- and random characters"
           }
         },
         "required": [
           "url",
-          "topic",
-          "user",
-          "password"
+          "topic"
+        ]
+      },
+      "NotificationsOn": {
+        "type": "object",
+        "properties": {
+          "client": {
+            "type": "string",
+            "description": "the app's id in Izmir's fixed list of clients (e.g. purpie): selects the notification's title, text and tap link. Unknown or missing: a neutral notification"
+          },
+          "platform": {
+            "type": "string",
+            "description": "android or ios; an iPhone makes Izmir turn on ntfy's wake-up through ntfy.sh"
+          }
+        },
+        "required": [
+          "client",
+          "platform"
         ]
       },
       "Notifications": {
@@ -1989,6 +2183,22 @@
           "ntfy"
         ]
       },
+      "NotificationsTest": {
+        "type": "object",
+        "properties": {
+          "sent": {
+            "type": "boolean",
+            "description": "the ntfy server took the notification"
+          },
+          "problem": {
+            "type": "string",
+            "description": "why not, when sent is false"
+          }
+        },
+        "required": [
+          "sent"
+        ]
+      },
       "Profiles": {
         "type": "object",
         "properties": {
@@ -1997,6 +2207,10 @@
             "items": {
               "$ref": "#/components/schemas/Profile"
             }
+          },
+          "notifications": {
+            "type": "boolean",
+            "description": "this Hermes has notifications through ntfy turned on (for every profile it serves)"
           }
         },
         "required": [

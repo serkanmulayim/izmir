@@ -16,5 +16,13 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a  # v7.0.1
         with:
           persist-credentials: false
+      # The notification tests run the real ntfy program; without it they are skipped.
+      - name: Install ntfy
+        continue-on-error: true
+        run: |
+          sudo mkdir -p /etc/apt/keyrings
+          sudo curl -fsSL -o /etc/apt/keyrings/ntfy.gpg https://archive.ntfy.sh/apt/keyring.gpg
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/ntfy.gpg] https://archive.ntfy.sh/apt stable main" | sudo tee /etc/apt/sources.list.d/ntfy.list
+          sudo apt-get update && sudo apt-get install -y ntfy
       - name: Run the tests
         run: tests/run.sh

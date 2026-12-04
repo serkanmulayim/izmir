@@ -23,7 +23,8 @@ from typing import Any, Awaitable, Callable, Optional
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from . import crypto, notify
+from . import crypto
+from .notifications.notifier import Notifier
 from .openapi import ROUTES
 from .store import Store, ecc_only_allowed, load_passphrase
 
@@ -40,7 +41,7 @@ SIGNATURE_HEADER = "X-Izmir-Signature"  # ECDSA signature of a request (by the a
 PQ_SIGNATURE_HEADER = "X-Izmir-Signature-PQ"  # post-quantum devices: the ML-DSA-87 signature next to the ECDSA one
 TOKEN_HEADER = "X-Izmir-Token"  # unsigned calls, when Izmir has a passphrase: the token derived from it
 UNSIGNED_PATHS = tuple(r.path for r in ROUTES if not r.signed)  # the only requests without signing
-HUB_VERSION = 1  # interface between the shared hub and each profile's plugin copy
+HUB_VERSION = 2  # interface between the shared hub and each profile's plugin copy
 # Answer to a P-256-only pairing request when the setup setting refuses such phones (error code pq_required).
 PQ_REQUIRED = ("This Hermes accepts only phones with post-quantum cryptography (PQC). This phone or app version does "
                "not support it: PQC needs Android 17 or newer, or iOS 26 or newer, and the newest app.")
@@ -84,8 +85,7 @@ class ProfileApi:
                  on_card: Callable[[str, str], Awaitable[tuple[int, str]]],
                  on_deleted: Callable[[str], Awaitable[bool]], voice: bool = False,
                  on_rename: Optional[Callable[[str], Awaitable[None]]] = None,
-                 on_remove: Optional[Callable[[], Awaitable[bool]]] = None,
-                 ntfy: Optional[notify.Ntfy] = None) -> None:
+                 on_remove: Optional[Callable[[], Awaitable[bool]]] = None) -> None:
         self.profile = profile  # profile id used in URLs ("default" for the main profile)
         self.store = store  # this profile's database
         self.name = name  # shown in the app
@@ -100,11 +100,7 @@ class ProfileApi:
         self._typing: dict[str, float] = {}  # conversation id → typing shown until (epoch s)
         self.closed = False  # profile left the hub: wake and end long-polls
         self.boot = ""  # the hub's boot id, set when the hub serves this profile
-        self.ntfy = ntfy  # this profile's ntfy settings when its notifications are on, else None
-        self.ntfy_grace = notify.GRACE_S  # how long a phone has to ask for news before a notification is sent
-        self._syncs = 0  # sync requests received so far
-        self._ntfy_sent = False  # a notification went out and no phone has asked for news since
-        self._ntfy_task: Optional[asyncio.Task] = None  # the notification waiting for its grace time
+        self.notifier: Optional[Notifier] = None  # the hub's notifications, set when the hub serves this profile
 
     def notify(self) -> None:
         """New events exist: wake every waiting sync call."""
@@ -120,40 +116,19 @@ class ProfileApi:
         self._typing.pop(conversation_id, None)
 
     def close(self) -> None:
-        """Stop serving: end waiting long-polls and drop a waiting notification."""
+        """Stop serving: end waiting long-polls."""
         self.closed = True
         self._changed.set()
-        if self._ntfy_task:
-            self._ntfy_task.cancel()
 
     def unseen(self) -> None:
-        """Hermes wrote a message: send the ntfy notification unless a phone asks for news within the grace time
-        (a connected phone asks again at once and shows the message itself). One notification until a phone asks.
-        Callers pass nothing in: the notification is notify.py's fixed text, whatever the message was."""
-        if self.ntfy is None or self._ntfy_sent or self.closed:
-            return
-        if self._ntfy_task:
-            self._ntfy_task.cancel()  # the grace time starts again with every message
-        self._ntfy_task = asyncio.get_running_loop().create_task(self._notify_later(self._syncs))
-
-    async def _notify_later(self, syncs: int) -> None:
-        """Wait the grace time; post the notification when no sync request arrived meanwhile."""
-        await asyncio.sleep(self.ntfy_grace)
-        if self._syncs != syncs or self.closed or self.ntfy is None:
-            return
-        self._ntfy_sent = True
-        sent, problem = await notify.publish(self.ntfy)
-        if not sent:
-            self._ntfy_sent = False
-            logger.warning("[izmir] profile %s: ntfy notification not sent: %s", self.profile, problem)
-
-    async def notifications(self, request: web.Request) -> web.Response:
-        """What the phone's ntfy app subscribes to, or null when this profile sends no notifications."""
-        return web.json_response({"ntfy": notify.app_details(self.ntfy) if self.ntfy else None})
+        """Hermes wrote a message: the hub's notifier decides which phones get a notification (those that do not
+        ask this profile for news within the grace time). Nothing of the message is passed on."""
+        if self.notifier is not None and not self.closed:
+            self.notifier.unseen(self.profile)
 
     def summary(self) -> dict[str, Any]:
         """Row for GET /v1/profiles."""
-        return {"id": self.profile, "name": self.name, "voice": self.voice, "ntfy": self.ntfy is not None}
+        return {"id": self.profile, "name": self.name, "voice": self.voice}
 
     # -- handlers (called by the hub after authentication) ---------------------------------
 
@@ -286,8 +261,8 @@ class ProfileApi:
             wait = min(MAX_WAIT_S, max(0, int(request.query.get("wait", "0"))))
         except ValueError:
             return _error(400, "bad_query", "cursor and wait must be integers.")
-        self._syncs += 1  # a phone asks for news: it shows them itself
-        self._ntfy_sent = False
+        if self.notifier is not None:  # a phone asks for news: it shows them itself
+            self.notifier.asked(request[DEVICE_KEY]["id"], self.profile)
         if cursor < 0:  # a client that only wants news from now on (e.g. a background notifier)
             return web.json_response({"events": [], "cursor": self.store.last_seq(), "more": False, "typing": [],
                                       "boot": self.boot})
@@ -343,6 +318,7 @@ class Hub:
         self.host, self.requested_port = "", 0  # where it listens
         self.tls_problem: Optional[str] = None  # last HTTPS self-check: None = passed (or not run yet)
         self.boot = secrets.token_hex(6)  # new each time Izmir starts: apps see a restart in every sync answer
+        self.notifier = Notifier(devices)  # notifications through ntfy (experimental): the ntfy server and who is told
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -363,6 +339,10 @@ class Hub:
         await self._runner.setup()
         # HTTPS only, with Izmir's own certificate; apps trust exactly that certificate (pinned via the QR).
         await web.TCPSite(self._runner, host, port, ssl_context=self.devices.keyring.tls_context()).start()
+        try:
+            self.notifier.start()  # in the background: the gateway does not wait for the ntfy server
+        except Exception as exc:  # notifications never stop Izmir
+            logger.error("[Izmir] notifications could not be started: %s", exc)
         # One real HTTPS request to ourselves: catches anything that breaks TLS here (e.g. a library that replaced
         # Python's ssl for the whole process). Izmir keeps running; the error says what to do.
         passphrase = load_passphrase()
@@ -400,6 +380,7 @@ class Hub:
         """Stop listening and close the device store."""
         for api in self.profiles.values():
             api.close()
+        await self.notifier.stop()
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
@@ -408,6 +389,7 @@ class Hub:
     def add(self, api: ProfileApi) -> None:
         """Start serving a profile."""
         api.boot = self.boot
+        api.notifier = self.notifier
         self.profiles[api.profile] = api
 
     def remove(self, api: ProfileApi) -> bool:
@@ -637,7 +619,29 @@ class Hub:
 
     async def list_profiles(self, request: web.Request) -> web.Response:
         """Profiles currently served (Izmir enabled and the gateway running them)."""
-        return web.json_response({"profiles": [a.summary() for a in self._sorted()]})
+        return web.json_response({"profiles": [a.summary() for a in self._sorted()],
+                                  "notifications": self.notifier.on})
+
+    async def notifications_on(self, request: web.Request) -> web.Response:
+        """This phone turns its notifications on: it gets what its ntfy app subscribes to (its own topic)."""
+        body = await _json(request)
+        details = await self.notifier.turn_on(request[DEVICE_KEY]["id"], body.get("client"), body.get("platform"))
+        if details is None:
+            return _error(409, "notifications_off", "This Hermes has no notifications through ntfy (on the Hermes "
+                                                    "machine: hermes izmir ntfy on).")
+        return web.json_response({"ntfy": details})
+
+    async def notifications_off(self, request: web.Request) -> web.Response:
+        """This phone turns its notifications off: nothing is posted to its topic any more."""
+        await self.notifier.turn_off(request[DEVICE_KEY]["id"])
+        return web.json_response({"ntfy": None})
+
+    async def notifications_test(self, request: web.Request) -> web.Response:
+        """Post the normal notification to this phone's own topic now (at most one per minute)."""
+        status, sent, problem = await self.notifier.test(request[DEVICE_KEY]["id"])
+        if status != 200:
+            return _error(status, {409: "notifications_off", 429: "rate_limited"}[status], problem)
+        return web.json_response({"sent": sent, "problem": problem})
 
     def _sorted(self) -> list[ProfileApi]:
         """Profiles with "default" first, then by name."""

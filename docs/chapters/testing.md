@@ -27,12 +27,19 @@ Hermes, profile or model is needed.
    (git-ignored) at the commit in `tests/hermes-agent.pin`, the version the tests are known to pass with.
 2. Prepares Hermes's isolated test environment (`setup-hermes.sh --runtime-only --test-environment`). The first run
    downloads Hermes's pinned Python and libraries; later runs are quick.
-3. Runs `tests/test_izmir.py` with Hermes's test runner (`scripts/run_tests.sh`).
+3. Runs `tests/test_izmir.py` and `tests/notifications/` with Hermes's test runner (`scripts/run_tests.sh`).
+
+`tests/notifications/` holds the tests of the [notifications through ntfy](notifications.md). Most of them start the
+real ntfy program (never a stand-in for the server) and are skipped when this machine has none with a server in it.
+Put one on `PATH`, or name it: `IZMIR_TEST_NTFY=/path/to/ntfy tests/run.sh`. On macOS, where the usual builds have no
+server, build one from ntfy's source (`go build -tags sqlite_omit_load_extension,osusergo` after
+`make cli-deps-static-sites`). No test sends anything to `ntfy.sh`.
 
 ## 3. Troubleshooting
 
 | Symptom | Fix |
 |---|---|
+| Notification tests are skipped | No ntfy program with a server was found: see section 2 |
 | "These tests run inside Hermes" | Plain `pytest` was used: run `tests/run.sh` |
 | "Note: hermes-agent is at …" | `../hermes-agent` is at another commit than the pin, so failures may come from Hermes changes. To use the pinned commit instead: `HERMES_AGENT_DIR=$PWD/.hermes-agent tests/run.sh` |
 

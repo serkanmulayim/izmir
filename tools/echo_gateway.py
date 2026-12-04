@@ -10,6 +10,7 @@ Hermes and aiohttp, from a hermes-agent checkout:
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -29,6 +30,9 @@ def main() -> None:
     parser.add_argument("--delay", type=float, default=1.5, help="seconds of 'typing' before each reply")
     parser.add_argument("--pair-limit", type=int, default=0,
                         help="pairing attempts allowed per minute (default: Izmir's own; test runs pair more often)")
+    parser.add_argument("--notifications", default="", metavar="URL",
+                        help="turn the ntfy notifications on with this address for phones (https://<name>.ts.net:8443) "
+                             "and no ntfy program: phones get their topic, nothing is ever posted")
     args = parser.parse_args()
 
     home = Path(args.home or tempfile.mkdtemp(prefix="izmir-echo-"))
@@ -38,6 +42,13 @@ def main() -> None:
         link.symlink_to(PLUGIN_DIR)
     (home / "config.yaml").write_text("plugins:\n  enabled:\n    - izmir\n")
     os.environ.update(HERMES_HOME=str(home), IZMIR_ENABLED="true", IZMIR_NAME="Echo Hermes")
+    if args.notifications:
+        # Izmir's notification settings as `hermes izmir ntfy on` saves them, with a program that does not exist:
+        # the switch, the topics and the test's "not sent" answer work, and no ntfy server is started.
+        ntfy = home / "plugin-data" / "izmir" / "ntfy"
+        ntfy.mkdir(parents=True, exist_ok=True)
+        (ntfy / "settings.json").write_text(json.dumps(
+            {"enabled": True, "app_url": args.notifications, "port": 2586, "program": str(ntfy / "no-ntfy-program")}))
 
     from hermes_cli.plugins import discover_plugins, get_plugin_manager
     discover_plugins(force=True)

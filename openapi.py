@@ -33,6 +33,16 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/v1/pq-keys", "pq_keys", False, "Izmir's post-quantum public keys (the app checks them against "
           "the fingerprint in the QR); 404 when this Izmir's Python lacks the algorithms", None, "PqKeys", (403, 404)),
     Route("GET", "/v1/profiles", "list_profiles", True, "Profiles this Hermes serves", None, "Profiles"),
+    Route("PUT", "/v1/notifications", "notifications_on", True,
+          "This phone turns its notifications through ntfy on (experimental): it gets what its ntfy app subscribes "
+          "to, the server's address and this phone's own topic. Repeating it returns the same topic. Error code: "
+          "notifications_off (this Hermes has them off)", "NotificationsOn", "Notifications", (400, 409)),
+    Route("DELETE", "/v1/notifications", "notifications_off", True,
+          "This phone turns its notifications off: Izmir forgets its topic and posts nothing to it any more", None,
+          "Notifications"),
+    Route("POST", "/v1/notifications/test", "notifications_test", True,
+          "Post the normal fixed notification to this phone's own topic now; at most one per minute. Error codes: "
+          "notifications_off (this phone has them off), rate_limited", None, "NotificationsTest", (409, 429)),
     Route("GET", "/v1/keys", "keys", True, "Every KEK Izmir hands out (older ones are retired after a rotation), locked to this device's agreement key", None, "Keys"),
     Route("PATCH", "/v1/p/{profile}", "rename_profile", True, "Rename a profile for every device", "ProfileRename",
           "ProfileResponse", (400, 404)),
@@ -40,9 +50,6 @@ ROUTES: tuple[Route, ...] = (
           "Stop serving a profile in apps (its chats stay on the Hermes machine)", None, "ProfileRemoved", (404, 409)),
     Route("GET", "/v1/p/{profile}/commands", "commands", True, "The profile's slash commands", None, "Commands",
           (404,)),
-    Route("GET", "/v1/p/{profile}/notifications", "notifications", True,
-          "What the phone's ntfy app subscribes to for this profile's notifications; ntfy is null when they are off",
-          None, "Notifications", (404,)),
     Route("GET", "/v1/p/{profile}/conversations", "list_conversations", True,
           "Conversations by last activity, newest first, a page at a time", None, "ConversationPage", (400, 404)),
     Route("GET", "/v1/p/{profile}/conversations/{item_id}/messages", "list_messages", True,
@@ -110,14 +117,21 @@ SCHEMAS: dict[str, Any] = {
                       **_B64, "description": "KEK sealed with HKDF(ECDH(x, agreement key), \"kek\"); for a "
                       "post-quantum device with HKDF-SHA384(ECDH secret + ML-KEM secret, \"kek\")"}})}},
                  ["current", "epk", "keys"]),
-    "Profile": _obj({"id": _STR, "name": _STR, "voice": {"type": "boolean"},
-                     "ntfy": {"type": "boolean", "description": "this profile sends ntfy notifications"}},
-                    ["id", "name"]),
-    "Ntfy": _obj({"url": {**_STR, "description": "the ntfy server as phones reach it"}, "topic": _STR,
-                  "user": {**_STR, "description": "the phones' read-only ntfy account; empty when there is none"},
-                  "password": _STR}),
+    "Profile": _obj({"id": _STR, "name": _STR, "voice": {"type": "boolean"}}, ["id", "name"]),
+    "Ntfy": _obj({"url": {**_STR, "description": "the ntfy server as phones reach it: https://<Tailscale name>:<port>"},
+                  "topic": {**_STR, "description": "this phone's own topic: izmir- and random characters"}},
+                 ["url", "topic"]),
+    "NotificationsOn": _obj({"client": {**_STR, "description": "the app's id in Izmir's fixed list of clients (e.g. "
+                                        "purpie): selects the notification's title, text and tap link. Unknown or "
+                                        "missing: a neutral notification"},
+                             "platform": {**_STR, "description": "android or ios; an iPhone makes Izmir turn on "
+                                          "ntfy's wake-up through ntfy.sh"}}),
     "Notifications": _obj({"ntfy": {"anyOf": [_ref("Ntfy"), {"type": "null"}]}}),
-    "Profiles": _obj({"profiles": {"type": "array", "items": _ref("Profile")}}),
+    "NotificationsTest": _obj({"sent": {"type": "boolean", "description": "the ntfy server took the notification"},
+                               "problem": {**_STR, "description": "why not, when sent is false"}}, ["sent"]),
+    "Profiles": _obj({"profiles": {"type": "array", "items": _ref("Profile")},
+                      "notifications": {"type": "boolean", "description": "this Hermes has notifications through "
+                                        "ntfy turned on (for every profile it serves)"}}, ["profiles"]),
     "ProfileRename": _obj({"name": {**_STR, "description": "1-40 characters after trimming"}}),
     "ProfileResponse": _obj({"profile": _ref("Profile")}),
     "ProfileRemoved": _obj({"removed": {**_STR, "description": "the profile id"}}),

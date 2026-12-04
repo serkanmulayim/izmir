@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs Izmir's tests inside Hermes: finds or downloads hermes-agent at the pinned commit, prepares its test
-# environment, then runs tests/test_izmir.py with Hermes's own test runner.
+# environment, then runs tests/test_izmir.py and tests/notifications with Hermes's own test runner.
 #
 #   tests/run.sh                                  # uses $HERMES_AGENT_DIR, ../hermes-agent, or downloads it
 #   HERMES_AGENT_DIR=/path/to/hermes-agent tests/run.sh
@@ -36,7 +36,7 @@ if [ "$HEAD" != "$PIN" ]; then
 fi
 
 # Make sure nothing from this run keeps running, also after a failure or Ctrl-C.
-cleanup() { pkill -f "$IZMIR/tests/test_izmir.py" 2>/dev/null || true; }
+cleanup() { pkill -f "$IZMIR/tests/" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 
 cd "$AGENT"
@@ -44,4 +44,4 @@ cd "$AGENT"
 ./setup-hermes.sh --runtime-only --test-environment
 # No model is called, so no API keys are passed to the tests.
 OPENROUTER_API_KEY="" OPENAI_API_KEY="" NOUS_API_KEY="" ANTHROPIC_API_KEY="" \
-    scripts/run_tests.sh "$IZMIR/tests/test_izmir.py"
+    scripts/run_tests.sh "$IZMIR/tests/test_izmir.py" "$IZMIR/tests/notifications"

@@ -27,7 +27,7 @@ hermes izmir revoke <id>                       # lock a phone out now; also star
 hermes izmir passphrase [--remove]             # set, change or remove the pairing passphrase
 hermes izmir home [on|off] [--name <title>]    # the home chat for cron results and `hermes send` (section 4)
 hermes izmir voice [on|off]                    # let the app send voice messages (section 5)
-hermes izmir ntfy [on|off|test]                # "You have messages" through an ntfy server (section 6)
+hermes izmir ntfy [on|off|test]                # "You have messages" through ntfy, experimental (section 6)
 hermes izmir rotate-keys                       # new encryption key; stored messages are locked again with it
 hermes izmir disable <profile>                 # stop serving one profile
 hermes -p <profile> izmir setup --name <name>  # rename a profile in apps (or long-press it in the app)
@@ -147,24 +147,20 @@ with what it needs, e.g. its API key); `hermes izmir status` says so. Restart th
 
 ## 6. Notifications
 
-Optional, off by default: while the app is closed, the phone's [ntfy](https://ntfy.sh) app shows "You have messages
-in Purpie" ([what it does](notifications.md#1-what-it-does)).
+Optional, off by default, experimental: while the app is closed, the phone's [ntfy](https://ntfy.sh) app shows "You
+have messages in Purpie" ([what it does](notifications.md#1-what-it-does)). One setting for every profile Izmir
+serves. Needs [Tailscale](tailscale.md) and the ntfy program on the Hermes machine.
 
-1. Run an ntfy server on the Hermes machine, with one account that only writes the topic (Izmir) and one that only
-   reads it (phones): [the steps](notifications.md#2-the-ntfy-server).
-2. In each profile that should notify:
+```
+hermes izmir ntfy on       # asks nothing; prints one `tailscale serve` line to run once
+hermes gateway restart     # Izmir starts its ntfy server with the gateway
+hermes izmir ntfy test     # checks the server and notifies every phone that has notifications on
+```
 
-   ```
-   hermes -p <profile> izmir ntfy on      # asks five questions
-   hermes gateway restart
-   hermes -p <profile> izmir ntfy test    # sends the notification once
-   ```
+`hermes izmir setup` asks the same after the choice "Tailscale", when Tailscale is connected on the machine.
+[The steps](notifications.md#2-turn-it-on), then [the phone](notifications.md#3-the-phone).
 
-   [What to answer](notifications.md#3-izmir).
-
-3. [The phone](notifications.md#4-the-phone).
-
-`hermes izmir ntfy` shows the settings, `ntfy on --again` asks for them again, `ntfy off` stops the notifications.
+`hermes izmir ntfy` shows the state, `ntfy off` stops the notifications (then restart the gateway).
 
 ## 7. Backups
 
