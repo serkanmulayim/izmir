@@ -55,7 +55,9 @@ Why ntfy, and what it sees: [optional dependencies](optional-dependencies.md#3-n
    sudo apt update && sudo apt install ntfy
    ```
 
-   Do not start it as a service: Izmir starts its own. A program outside `PATH`:
+   Do not start it as a service: Izmir starts its own (`sudo systemctl disable --now ntfy` after the install
+   above). Without sudo: download the ntfy program for your system from
+   [ntfy's releases](https://github.com/binwiederhier/ntfy/releases) into your home folder and name it:
    `hermes izmir ntfy on --program /path/to/ntfy`. It must be a build with the server in it (Homebrew's on macOS
    has none).
 2. Answer yes to the notifications question in `hermes izmir setup` (asked after the choice "Tailscale", when
@@ -66,10 +68,11 @@ Why ntfy, and what it sees: [optional dependencies](optional-dependencies.md#3-n
    ```
 
    Nothing is asked: Izmir reads the machine's Tailscale name (`tailscale status --json`, read only).
-3. Run the line it prints, once, as an administrator:
+3. Run the line it prints, once. On Linux it needs `sudo`, because only root may change what Tailscale offers
+   ([why](tailscale.md#2-the-commands-that-need-sudo)); Izmir never runs it:
 
    ```
-   tailscale serve --bg --https=8443 http://127.0.0.1:2586
+   sudo tailscale serve --bg --https=8443 http://127.0.0.1:2586
    ```
 
    If Tailscale prints a web address, open it, turn on HTTPS certificates, and run the line again. Turning on HTTPS

@@ -51,7 +51,7 @@ whether to allow [ECC-only phones](#ecc-only-phones), an optional **pairing pass
 
 | How the phone reaches Hermes | Route | Address | Also needed |
 |---|---|---|---|
-| Tailscale | 1 | the Hermes machine's Tailscale name, e.g. `my-hermes:8790` | Tailscale on the phone and on the Hermes machine; on the Hermes machine, as an administrator: `tailscale serve --bg --tcp=8790 tcp://127.0.0.1:8790` ([steps](tailscale.md)) |
+| Tailscale | 1 | the Hermes machine's Tailscale name, e.g. `my-hermes:8790` | Tailscale on the phone and on the Hermes machine; on the Hermes machine, once: `sudo tailscale serve --bg --tcp=8790 tcp://127.0.0.1:8790` ([steps](tailscale.md), [why sudo](tailscale.md#2-the-commands-that-need-sudo)) |
 | Cloudflare Tunnel | 3 | your host name, e.g. `izmir.example.com` | a [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/) to your host name, with the ingress `setup` prints |
 | Same network, Hermes on this computer | 2 | this computer's LAN IP (`setup` suggests it) | a fixed IP for this computer (a DHCP reservation in the router) |
 | Same network, Hermes in a VM | 1 | the VM host's LAN IP, e.g. `192.168.1.30:8790` | on the VM's host, keep running: `ssh -N -g -L 8790:127.0.0.1:8790 <user>@<the VM>` |
@@ -187,7 +187,8 @@ keys, and the key files) and of each profile (`chats.db` and `blobs`). Copy thes
    - an [ntfy server](notifications.md) that Izmir started and that still runs (it normally stops with the
      gateway);
    - the `tailscale serve` entries that lead to Izmir's port and to Izmir's ntfy, and no other entry. Where
-     Tailscale allows that only to an administrator, purge prints the lines to run, e.g.
+     Tailscale allows that only to root (the usual case on Linux,
+     [why](tailscale.md#2-the-commands-that-need-sudo)), purge prints the lines to run with `sudo`:
      `tailscale serve --tcp=8790 off` and `tailscale serve --https=8443 off`.
 3. `hermes plugins remove izmir`.
 
