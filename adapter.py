@@ -15,6 +15,7 @@ import contextvars
 import io
 import logging
 import mimetypes
+import re
 import time
 import uuid
 from datetime import UTC, datetime
@@ -46,6 +47,11 @@ THUMB_PX = 32  # longest side of the blurred image preview
 STOP_FLUSH_S = 0.5  # on disconnect, how long ended long-polls get to answer before the listener stops
 SESSION_DELETE_RETRY_S = 60  # retry interval for Hermes session deletes refused while a turn ran
 _LIVE: dict[str, "IzmirAdapter"] = {}  # chat_id → adapter that owns it (routes metrics)
+
+
+# Hermes's echo of a voice message's transcript (gateway.voice.transcript_echo_short: 🎙️ "…", in one language «…»).
+TRANSCRIPT_ECHO = re.compile("^\U0001F399\uFE0F? ?[\"\u00AB](.*)[\"\u00BB]$", re.DOTALL)
+VOICE_WAIT_SECONDS = 600  # a voice message waits this long for its transcript; later echoes go to newer ones
 
 
 def _message_kind(mime: str, voice: bool) -> MessageType:
@@ -232,6 +238,7 @@ class IzmirAdapter(BasePlatformAdapter):
         self._context: Optional[contextvars.Context] = None  # this profile's scope, for work started by the hub
         self._retry_task: Optional[asyncio.Task] = None  # retries Hermes session deletes that were busy
         self._inbound: dict[str, tuple[str, float]] = {}  # chat_id → (last inbound id, monotonic time)
+        self._voice_waiting: dict[str, list[tuple[str, float]]] = {}  # chat_id → voice messages handed to Hermes whose transcript has not come back: (id, monotonic time), oldest first
         self._chat_locks: dict[str, asyncio.Lock] = {}  # chat_id → keeps one chat's messages in order
         self._cards: dict[str, dict[str, Any]] = {}  # card message id → what answering it resolves (open cards)
         self._loop: Optional[asyncio.AbstractEventLoop] = None  # gateway loop (for hook threads)
@@ -399,6 +406,8 @@ class IzmirAdapter(BasePlatformAdapter):
                                      else MessageType.TEXT, **common)
             _LIVE[chat_id] = self
             self._inbound[chat_id] = (message_id, time.monotonic())
+            if event.message_type == MessageType.VOICE:
+                self._voice_waiting.setdefault(chat_id, []).append((message_id, time.monotonic()))
             try:
                 await self.handle_message(event)
             except Exception:
@@ -452,7 +461,30 @@ class IzmirAdapter(BasePlatformAdapter):
             self._store.add_notice(content.strip(), kind)
             self._server.notify()
             return SendResult(success=True, message_id=uuid.uuid4().hex)
+        if (shown := self._transcript(chat_id, content)) is not None:
+            return shown
         return self._post(chat_id, "text", {"text": content})
+
+    def _transcript(self, chat_id: str, content: str) -> Optional[SendResult]:
+        """Hermes echoes what it heard in a voice message (``🎙️ "…"``): show it as the user's own message, in
+        place of the recording, which is deleted here. None when ``content`` is not such an echo, or no voice
+        message of this chat is waiting for one (then it is posted like any text).
+
+        The echo names no message, so it goes to the voice message waiting longest in this chat; one that got no
+        echo within VOICE_WAIT_SECONDS (speech-to-text failed) stops waiting and stays a recording."""
+        match = TRANSCRIPT_ECHO.match(content.strip())
+        if match is None or not self._store or not self._server:
+            return None
+        now = time.monotonic()
+        waiting = [w for w in self._voice_waiting.get(chat_id, []) if now - w[1] <= VOICE_WAIT_SECONDS]
+        while waiting:
+            message_id = waiting.pop(0)[0]
+            self._voice_waiting[chat_id] = waiting
+            if self._store.voice_to_transcript(message_id, match.group(1)) is not None:
+                self._server.notify()
+                return SendResult(success=True, message_id=message_id)
+        self._voice_waiting.pop(chat_id, None)
+        return None
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *,
                            finalize: bool = False) -> SendResult:

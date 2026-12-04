@@ -1974,8 +1974,10 @@
               "text",
               "file",
               "card",
-              "metrics"
-            ]
+              "metrics",
+              "transcript"
+            ],
+            "description": "transcript: the user's voice message as text, body {text}. The message is sent as a file (voice); when Hermes has transcribed it, a message event with the same id replaces it and the recording is deleted on Izmir"
           },
           "enc": {
             "$ref": "#/components/schemas/Envelope"
@@ -2143,7 +2145,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "message, status, conversation, conversation_deleted, keys, notice; apps ignore unknown kinds"
+            "description": "message, status, conversation, conversation_deleted, keys, notice; apps ignore unknown kinds. A message event whose id the app already has replaces that message (an answered card, a voice message turned into its transcript)"
           },
           "data": {
             "type": "object"

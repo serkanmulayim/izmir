@@ -116,7 +116,11 @@ SCHEMAS: dict[str, Any] = {
         {"name": _STR, "description": _STR, "args": _STR}, ["name"])}}),
     "Envelope": _obj({"v": {"const": 1}, "kek": _STR, "dek": _B64, "ct": _B64}),
     "Message": _obj({"id": _STR, "conversation_id": _STR, "sender": {"enum": ["user", "agent"]},
-                     "type": {"enum": ["text", "file", "card", "metrics"]}, "enc": _ref("Envelope"),
+                     "type": {"enum": ["text", "file", "card", "metrics", "transcript"],
+                              "description": "transcript: the user's voice message as text, body {text}. The "
+                              "message is sent as a file (voice); when Hermes has transcribed it, a message "
+                              "event with the same id replaces it and the recording is deleted on Izmir"},
+                     "enc": _ref("Envelope"),
                      "status": {"enum": ["sent", "delivered", "failed"]}, "created": _NUM}),
     "MessageResponse": _obj({"message": _ref("Message")}),
     "SendRequest": _obj({"id": _STR, "conversation_id": _STR, "type": {"enum": ["text", "file"]},
@@ -131,7 +135,9 @@ SCHEMAS: dict[str, Any] = {
     "Deleted": _obj({"hermes_session": {"enum": ["deleted", "pending"]}}),
     "Event": _obj({"seq": {"type": "integer"},
                    "kind": {"type": "string", "description": "message, status, conversation, conversation_deleted, keys, notice; "
-                                                             "apps ignore unknown kinds"},
+                                                             "apps ignore unknown kinds. A message event whose id the "
+                                                             "app already has replaces that message (an answered "
+                                                             "card, a voice message turned into its transcript)"},
                    "data": {"type": "object"}}),
     "Sync": _obj({"events": {"type": "array", "items": _ref("Event")}, "cursor": {"type": "integer"},
                   "more": {"type": "boolean"}, "typing": {"type": "array", "items": _STR},

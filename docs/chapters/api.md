@@ -111,6 +111,7 @@ The decrypted body by `type`:
 |---|---|
 | `text` | `{text}`: full text, never truncated, CommonMark |
 | `file` | `{file_id, key, name, mime, size, caption, voice, thumb?}`: `key` is the file key (base64url); `thumb` a tiny base64url JPEG |
+| `transcript` | `{text}`: the user's voice message as text. Hermes's transcript replaces the `file` message (same id, a new `message` event); the recording is deleted on Izmir |
 | `card` | `{kind: approval\|clarify\|choice\|model\|confirm, text, options:[{label, value, style, current?, group?}], other, state: open\|answered\|expired, answer}` |
 | `metrics` | `{reply_to, turn_seconds, ttft_seconds, context_tokens, context_length, output_tokens, reasoning_tokens, input_tokens, cache_read_tokens, api_calls, model}` |
 

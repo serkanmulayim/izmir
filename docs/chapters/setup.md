@@ -136,7 +136,9 @@ chat the home chat instead. `hermes izmir home off` stops both. Restart the gate
 ## 5. Voice messages
 
 With voice messages on (a setup question, or `hermes izmir voice on`), apps offer a record button for that profile.
-Hermes transcribes the recording with its own speech-to-text and answers in text. The models are Hermes settings
+Hermes transcribes the recording with its own speech-to-text and answers in text. The chat then shows the words
+as your message and Izmir deletes its copy of the recording (Hermes keeps its own copy in its cache for a while).
+The models are Hermes settings
 (`stt.provider`, and `tts.provider` for spoken output): Hermes's local engines, a local server, or a cloud provider.
 Apps show the button grayed out while Hermes's speech-to-text is not set up (`stt.enabled` false, or no provider
 with what it needs, e.g. its API key); `hermes izmir status` says so. Restart the gateway after a change.
