@@ -113,6 +113,194 @@ def build_pq(c, previous: dict, es: bytes, ee: bytes, app_epk: str, server_epk: 
     }
 
 
+def build_refused(c, v: dict) -> dict:
+    """Inputs every implementation must refuse, made from the vectors in ``v``: changed, cut, moved or mixed-up
+    data. Each case has a ``name`` saying what was done."""
+    a, m, f = v["aes_gcm"], v["message"], v["file"]
+    sealed = bytes.fromhex(a["sealed"])
+
+    def flip(data: bytes, index: int) -> bytes:
+        """``data`` with one bit of the byte at ``index`` changed."""
+        index %= len(data)
+        return data[:index] + bytes([data[index] ^ 1]) + data[index + 1:]
+
+    def unseal_case(name: str, blob: bytes, key: str = a["key"], aad: str = a["aad"]) -> dict:
+        """One AES-256-GCM blob that must not open."""
+        return {"name": name, "key": key, "blob": blob.hex(), "aad": aad}
+
+    unseal = [
+        unseal_case("a ciphertext byte changed", flip(sealed, c.IV_BYTES)),
+        unseal_case("a tag byte changed", flip(sealed, -1)),
+        unseal_case("an IV byte changed", flip(sealed, 0)),
+        unseal_case("another key", sealed, key=_hex(2, 32).hex()),
+        unseal_case("other additional data", sealed, aad="izmir/v1|other"),
+        unseal_case("the last byte cut off", sealed[:-1]),
+        unseal_case("shorter than an IV and a tag", sealed[:c.IV_BYTES + c.TAG_BYTES - 1]),
+        unseal_case("empty", b""),
+    ]
+
+    env, kek_id, other_id = m["envelope"], m["kek_id"], "8899aabbccddeeff"
+
+    def envelope_case(name: str, envelope: dict | None = None, keks: dict | None = None, **context: str) -> dict:
+        """One message envelope that must not open as the message of ``context`` with the keys ``keks``."""
+        return {"name": name, "keks": {kek_id: m["kek"]} if keks is None else keks,
+                "conversation_id": context.get("conversation_id", m["conversation_id"]),
+                "message_id": context.get("message_id", m["message_id"]),
+                "sender": context.get("sender", m["sender"]), "type": context.get("type", m["type"]),
+                "envelope": env if envelope is None else envelope}
+
+    def changed(field: str) -> str:
+        """The envelope's base64url ``field`` with one bit changed."""
+        return c.b64e(flip(c.b64d(env[field]), c.IV_BYTES))
+
+    envelope = [
+        envelope_case("opened in another conversation", conversation_id="conv-0002"),
+        envelope_case("opened as another message", message_id="msg-00000002"),
+        envelope_case("opened as the agent's message", sender="agent"),
+        envelope_case("opened as another type", type="card"),
+        envelope_case("named after another key id of the same key", {**env, "kek": other_id},
+                      keks={kek_id: m["kek"], other_id: m["kek"]}),
+        envelope_case("another key under the same id", keks={kek_id: _hex(21, 32).hex()}),
+        envelope_case("no key with that id", keks={}),
+        envelope_case("the wrapped key changed", {**env, "dek": changed("dek")}),
+        envelope_case("the ciphertext changed", {**env, "ct": changed("ct")}),
+        envelope_case("the wrapped key and the ciphertext swapped", {**env, "dek": env["ct"], "ct": env["dek"]}),
+        envelope_case("the title's wrapped key", {**env, "dek": v["title"]["envelope"]["dek"]}),
+        envelope_case("without the wrapped key", {k: x for k, x in env.items() if k != "dek"}),
+        envelope_case("without the ciphertext", {k: x for k, x in env.items() if k != "ct"}),
+        envelope_case("without the key id", {k: x for k, x in env.items() if k != "kek"}),
+        envelope_case("another version", {**env, "v": 2}),
+        envelope_case("without a version", {k: x for k, x in env.items() if k != "v"}),
+        envelope_case("the wrapped key is not base64", {**env, "dek": "***"}),
+        envelope_case("the ciphertext is empty", {**env, "ct": ""}),
+    ]
+
+    # Files: the blob is made of byte ranges [start, end) of the "file" vector's blob (two chunks), then one bit
+    # of the byte at "flip" is changed; or it is given whole as "blob".
+    size, full = len(c.b64d(f["blob"])), c.SEALED_CHUNK_BYTES
+
+    def file_case(name: str, parts: list | None = None, flip_at: int | None = None, key: str = f["key"],
+                  file_id: str = f["file_id"], blob: bytes | None = None) -> dict:
+        """One encrypted file that must not open."""
+        case = {"name": name, "key": key, "file_id": file_id}
+        if blob is not None:
+            return {**case, "blob": c.b64e(blob)}
+        return {**case, "parts": [[0, size]] if parts is None else parts, "flip": flip_at}
+
+    files = [
+        file_case("the two chunks swapped", [[full, size], [0, full]]),
+        file_case("only the first chunk", [[0, full]]),
+        file_case("only the last chunk", [[full, size]]),
+        file_case("the last byte cut off", [[0, size - 1]]),
+        file_case("the first chunk twice", [[0, full], [0, full], [full, size]]),
+        file_case("the last chunk twice", [[0, size], [full, size]]),
+        file_case("a byte of the first chunk changed", flip_at=100),
+        file_case("a byte of the last chunk changed", flip_at=size - 1),
+        file_case("another file id", file_id="file-0002"),
+        file_case("another key", key=_hex(91, 32).hex()),
+        file_case("empty", []),
+        file_case("one chunk sealed as not the last one",
+                  blob=c.seal(bytes.fromhex(f["key"]), b"cut", c.chunk_aad(f["file_id"], 0, False), _hex(160, 12))),
+    ]
+
+    # Pairing texts: the bytes inside the "pairing" vector's text, changed.
+    raw = c.b64d(v["pairing"]["pairing_text"][len(c.PAIR_PREFIX):])
+    n = raw[0]
+    key_at = 1 + n + 9
+
+    def text(payload: bytes) -> str:
+        """A pairing text around ``payload``."""
+        return c.PAIR_PREFIX + c.b64e(payload)
+
+    texts = [
+        ("empty", ""),
+        ("the prefix alone", c.PAIR_PREFIX),
+        ("another prefix", "izmir2." + c.b64e(raw)),
+        ("not base64", c.PAIR_PREFIX + "***"),
+        ("one byte", text(raw[:1])),
+        ("cut in half", text(raw[:len(raw) // 2])),
+        ("the last byte cut off", text(raw[:-1])),
+        ("one byte too many", text(raw + b"\x00")),
+        ("an address length beyond the text", text(bytes([255]) + raw[1:])),
+        ("an unknown flag", text(raw + bytes([0x80]))),
+        ("the passphrase flag without a salt", text(raw + bytes([c.QR_PASSPHRASE]))),
+        ("the passphrase flag with a short salt", text(raw + bytes([c.QR_PASSPHRASE]) + _hex(220, c.SALT_BYTES - 1))),
+        ("the post-quantum flag without a fingerprint", text(raw + bytes([c.QR_POST_QUANTUM]))),
+        ("the post-quantum flag with a short fingerprint",
+         text(raw + bytes([c.QR_POST_QUANTUM]) + _hex(230, c.PQ_FINGERPRINT_BYTES - 1))),
+        ("a server key that is not on the curve", text(raw[:key_at] + b"\x02" + b"\xff" * 32 + raw[key_at + 33:])),
+        ("a server key of an unknown form", text(raw[:key_at] + b"\x05" + raw[key_at + 1:])),
+    ]
+    return {"unseal": unseal, "envelope": envelope, "file": files,
+            "pairing_text": [{"name": name, "text": value} for name, value in texts]}
+
+
+def build_file_sizes(c) -> list:
+    """Files at the sizes where the chunk count changes (plain byte i = i mod 251), sealed with fixed IVs (one per
+    chunk): every implementation gets the same blob (its SHA-256 is given) and opens it again."""
+    key, file_id, cases = _hex(92, 32), "file-0003", []
+    for name, size in (("empty", 0), ("one byte", 1), ("one byte less than a chunk", c.CHUNK_BYTES - 1),
+                       ("exactly one chunk", c.CHUNK_BYTES), ("one byte more than a chunk", c.CHUNK_BYTES + 1),
+                       ("exactly two chunks", 2 * c.CHUNK_BYTES)):
+        data = bytes(i % 251 for i in range(size))
+        count = max(1, -(-size // c.CHUNK_BYTES))
+        ivs = [_hex(170 + i, 12) for i in range(count)]
+        blob = b"".join(c.seal(key, data[i * c.CHUNK_BYTES:(i + 1) * c.CHUNK_BYTES],
+                               c.chunk_aad(file_id, i, i == count - 1), ivs[i]) for i in range(count))
+        cases.append({"name": name, "key": key.hex(), "file_id": file_id, "plain_size": size,
+                      "plain_sha256": hashlib.sha256(data).hexdigest(), "ivs": [iv.hex() for iv in ivs],
+                      "blob_size": len(blob), "blob_sha256": hashlib.sha256(blob).hexdigest()})
+    return cases
+
+
+def refused_file_blob(c, vectors: dict, case: dict) -> bytes:
+    """The encrypted bytes of one "refused" file case (see [build_refused])."""
+    if "blob" in case:
+        return c.b64d(case["blob"])
+    base = c.b64d(vectors["file"]["blob"])
+    blob = b"".join(base[start:end] for start, end in case["parts"])
+    if case["flip"] is not None:
+        blob = blob[:case["flip"]] + bytes([blob[case["flip"]] ^ 1]) + blob[case["flip"] + 1:]
+    return blob
+
+
+def check_refused(c, vectors: dict) -> None:
+    """Every "refused" case raises CryptoError (nothing else), and every "file_sizes" case opens."""
+    r = vectors["refused"]
+
+    def refuses(kind: str, case: dict, run) -> None:
+        """``run`` must raise CryptoError."""
+        try:
+            run()
+        except c.CryptoError:
+            return
+        except Exception as exc:
+            raise AssertionError(f"{kind}: {case['name']}: {type(exc).__name__} instead of CryptoError") from exc
+        raise AssertionError(f"{kind}: {case['name']}: was accepted")
+
+    for case in r["unseal"]:
+        refuses("unseal", case, lambda: c.unseal(bytes.fromhex(case["key"]), bytes.fromhex(case["blob"]), case["aad"]))
+    for case in r["envelope"]:
+        keks = {k: bytes.fromhex(x) for k, x in case["keks"].items()}
+        refuses("envelope", case, lambda: c.open_envelope(case["envelope"], keks.get, lambda k: c.msg_aad(
+            case["conversation_id"], case["message_id"], case["sender"], case["type"], k)))
+    for case in r["file"]:
+        refuses("file", case, lambda: c.unseal_file(bytes.fromhex(case["key"]), case["file_id"],
+                                                    refused_file_blob(c, vectors, case)))
+    for case in r["pairing_text"]:
+        refuses("pairing text", case, lambda: c.parse_pairing(case["text"]))
+    for case in vectors["file_sizes"]:
+        key, data = bytes.fromhex(case["key"]), bytes(i % 251 for i in range(case["plain_size"]))
+        blob = c.seal_file(key, case["file_id"], data)  # random IVs: the size is what can be compared
+        assert len(blob) == case["blob_size"], f"file size {case['name']}"
+        assert c.unseal_file(key, case["file_id"], blob) == data, f"file size {case['name']}"
+    # Random values are new every time: two seals of the same text differ, and both open.
+    key = bytes.fromhex(vectors["aes_gcm"]["key"])
+    one, two = c.seal(key, b"same", "aad"), c.seal(key, b"same", "aad")
+    assert one != two and one[:c.IV_BYTES] != two[:c.IV_BYTES] and c.unseal(key, two, "aad") == b"same"
+    assert c.new_key() != c.new_key()
+
+
 def build(c, previous: dict | None = None) -> dict:
     """Every vector, computed with crypto module ``c``. ``previous``: the current vectors.json; its random
     post-quantum values are kept while they are valid, so the file stays the same from run to run."""
@@ -206,6 +394,9 @@ def build(c, previous: dict | None = None) -> dict:
         "request_signature": c.ecdsa_sign(sign_key, req_text), "status": 200, "response_body": resp_body.decode(),
         "response_string": resp_text, "response_signature": c.ecdsa_sign(server_static, resp_text),
     }
+    # What must be refused, and files at the chunk boundaries.
+    v["refused"] = build_refused(c, v)
+    v["file_sizes"] = build_file_sizes(c)
     # Post-quantum mode: the same P-256 keys, plus ML-KEM-1024 and ML-DSA-87 (skipped where they are missing).
     if c.pq_available():
         old = dict((previous or {}).get("post_quantum") or {})
@@ -231,6 +422,7 @@ def check(c, vectors: dict) -> None:
     assert c.ecdsa_ok(c.b64d(s["sign_public"]), s["request_string"], s["request_signature"])
     assert c.ecdsa_ok(c.b64d(s["server_public"]), s["response_string"], s["response_signature"])
     assert not c.ecdsa_ok(c.b64d(s["sign_public"]), s["response_string"], s["request_signature"])
+    check_refused(c, vectors)
     pp = vectors["passphrase"]
     assert unicodedata.normalize("NFKC", pp["passphrase"]).strip() == pp["normalized"]
     assert c.parse_pairing(pp["pairing_text"])["s"].hex() == pp["salt"]

@@ -143,7 +143,7 @@ detect reordered, missing or appended chunks. The file key travels only inside t
 announces the file.
 
 `sender` is `user` or `agent`; with it in the AAD, a reply sent back as the user's own message does not decrypt.
-Shared test vectors for app implementations: `tests/vectors.json` (built by `tests/vectors.py`).
+Shared test vectors for app implementations: `tests/vectors.json` (built by `tests/vectors.py`). Its `refused` section lists inputs every implementation must refuse (changed, cut or mixed-up blobs, envelopes, files and pairing texts), and `file_sizes` lists files at the sizes where the chunk count changes.
 
 ## 4. Pairing
 

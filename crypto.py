@@ -363,7 +363,12 @@ def parse_pairing(text: str) -> dict[str, Any]:
     (None without [QR_POST_QUANTUM])}."""
     if not text.startswith(PAIR_PREFIX):
         raise CryptoError("not a pairing text")
-    raw = b64d(text[len(PAIR_PREFIX):])
+    try:
+        raw = b64d(text[len(PAIR_PREFIX):])
+    except ValueError as exc:
+        raise CryptoError("damaged pairing text") from exc
+    if not raw:
+        raise CryptoError("damaged pairing text")
     n = raw[0]
     base = 1 + n + 9 + 33 + 32
     flags = raw[base] if len(raw) > base else 0
