@@ -25,6 +25,8 @@ flowchart LR
 - One listener per Hermes, shared by every served profile; each profile keeps its own chats.
 - Sync with no loss while offline, delivery status, typing, approval and question cards, files both ways.
 - A home chat for cron results (`deliver: izmir`) and `hermes send --to izmir`.
+- Optional [notifications through your own ntfy server](docs/chapters/notifications.md): one fixed text, nothing
+  from a chat.
 - Voice messages, transcribed by Hermes's own speech-to-text; slash-command pickers (`/model`, `/reasoning`) as cards.
 
 **Status:** early development.
@@ -41,7 +43,7 @@ hermes izmir pair                              # QR for your app (one use, 5 min
 ```
 
 Docs: [setup](docs/chapters/setup.md), [encryption and pairing protocol](docs/chapters/encryption-and-pairing-protocol.md),
-[API](docs/chapters/api.md), [security](docs/chapters/security.md), [testing](docs/chapters/testing.md).
+[optional dependencies](docs/chapters/optional-dependencies.md), [notifications](docs/chapters/notifications.md), [API](docs/chapters/api.md), [security](docs/chapters/security.md), [testing](docs/chapters/testing.md).
 
 ## License
 
