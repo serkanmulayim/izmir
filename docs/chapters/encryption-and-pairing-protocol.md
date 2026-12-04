@@ -145,6 +145,8 @@ announces the file.
 `sender` is `user` or `agent`; with it in the AAD, a reply sent back as the user's own message does not decrypt.
 Shared test vectors for app implementations: `tests/vectors.json` (built by `tests/vectors.py`). Its `refused` section lists inputs every implementation must refuse (changed, cut or mixed-up blobs, envelopes, files and pairing texts), and `file_sizes` lists files at the sizes where the chunk count changes.
 
+One test creates every kind of content (text of both sides, files, cards, statistics, a title) and checks that none of it is readable in Izmir's stored data or in any answer, that no key is stored in the clear, and that each sealed body opens only as its own message. Plain by design: ids, sender, type, status, times, profile and device names, and the value of a tapped card button. A received file is handed to Hermes decrypted, so Hermes's own media cache holds it readable ([Security](security.md)).
+
 ## 4. Pairing
 
 Pairing introduces one app to one Izmir: the app learns Izmir's pairing key and certificate, Izmir learns the

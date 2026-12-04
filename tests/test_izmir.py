@@ -2910,3 +2910,133 @@ def test_profile_added_and_taken_away_while_devices_are_paired(env, monkeypatch,
             await main.disconnect()
 
     asyncio.run(flow())
+
+
+@pytest.mark.parametrize("post_quantum", [False, True])
+def test_every_content_field_is_encrypted_at_rest_and_on_the_wire(env, monkeypatch, capsys, tmp_path, post_quantum):
+    """Everything a person or Hermes wrote is sealed wherever it is stored or sent: the body of every message type
+    (text of both sides, file details with name, caption, preview and file key, cards, statistics), chat titles and
+    file contents. None of it appears in the Hermes home on disk or in any answer; no KEK is stored in the clear;
+    and each sealed body opens only as the message it belongs to. Plain by design: ids, sender, type, status,
+    times, profile and device names, and the value of a tapped card button."""
+    registry, manager, _ = env
+    received: list = []
+    adapter = _adapter(registry, monkeypatch, received)
+    crypto = _crypto(adapter)
+    if post_quantum and not crypto.pq_available():
+        pytest.skip("this Python has no ML-KEM or ML-DSA")
+    from hermes_cli.lifecycle import invoke_hook
+    said = {  # what each side wrote, by where it is stored
+        "user text": "MARK-user-text-7f3a", "agent text": "MARK-agent-text-91c2", "title": "MARK-title-55d0",
+        "file name": "MARK-name-3b7e.txt", "file caption": "MARK-caption-c41f", "file content": "MARK-content-0a9d",
+        "card command": "MARK-command-e672", "image caption": "MARK-image-caption-2d18", "model": "MARK-model-b0b4"}
+
+    async def flow():
+        assert await adapter.connect()
+        try:
+            async with _client(adapter) as http:
+                app = App(http, crypto, caps=list(crypto.PQ_CAPS) if post_quantum else None)
+                assert (await app.pair(_pair_code(manager, capsys), "phone")).status_code == 200
+                conv = uuid.uuid4().hex
+                first = uuid.uuid4().hex
+                assert (await app.send("default", conv, said["user text"], mid=first)).status_code == 200
+                await _wait_for(lambda: received)
+                assert (await app.rename("default", conv, said["title"])).status_code == 200
+                r, file_id, file_key = await app.upload("default", conv, said["file content"].encode() * 50)
+                assert r.status_code == 200
+                assert (await app.send_file("default", conv, file_id, file_key, said["file name"], "text/plain",
+                                            len(said["file content"]) * 50, caption=said["file caption"])).status_code == 200
+                assert (await adapter.send(conv, said["agent text"])).success
+                await adapter.send_exec_approval(chat_id=conv, command=said["card command"], session_key=f"s:{conv}",
+                                                 request_id="req-1")
+                png = tmp_path / "picture.png"
+                png.write_bytes(_png())
+                assert (await adapter.send_image_file(conv, str(png), caption=said["image caption"])).success
+                monkeypatch.setenv("HERMES_SESSION_PLATFORM", "izmir")
+                monkeypatch.setenv("HERMES_SESSION_CHAT_ID", conv)
+                invoke_hook("post_api_request", platform="izmir", model=said["model"], context_length=1000,
+                            started_at=time.time(), usage={"prompt_tokens": 10, "output_tokens": 5})
+                await asyncio.to_thread(invoke_hook, "post_llm_call", platform="izmir")
+
+                async def messages() -> list:
+                    """Every message of the chat as sent to the app (sealed)."""
+                    events = (await http.get("/v1/p/default/sync", params={"cursor": 0, "wait": 0})).json()["events"]
+                    latest = {e["data"]["id"]: e["data"] for e in events if e["kind"] == "message"}
+                    return list(latest.values())
+
+                for _ in range(100):
+                    if any(m["type"] == "metrics" for m in await messages()):
+                        break
+                    await asyncio.sleep(0.05)
+                sealed = await messages()
+                # Every kind of message is there, and the app reads what was written.
+                kinds = {(m["sender"], m["type"]) for m in sealed}
+                assert kinds == {("user", "text"), ("user", "file"), ("agent", "text"), ("agent", "card"),
+                                 ("agent", "file"), ("agent", "metrics")}, kinds
+                opened = {(m["sender"], m["type"]): app.open_message(m)["body"] for m in sealed}
+                assert opened[("user", "text")]["text"] == said["user text"]
+                assert opened[("agent", "text")]["text"] == said["agent text"]
+                assert opened[("user", "file")]["name"] == said["file name"]
+                assert opened[("user", "file")]["caption"] == said["file caption"]
+                assert said["card command"] in opened[("agent", "card")]["text"]
+                assert opened[("agent", "file")]["caption"] == said["image caption"] and opened[("agent", "file")]["thumb"]
+                assert opened[("agent", "metrics")]["model"] == said["model"]
+                assert (await app.conversations("default"))[0]["title"] == said["title"]
+                # 1. On the wire: every message carries only an envelope, and no answer has a readable word of it.
+                for m in sealed:
+                    assert set(m) == {"id", "conversation_id", "sender", "type", "enc", "status", "created"}, set(m)
+                    assert set(m["enc"]) == {"v", "kek", "dek", "ct"}
+                answers = [await http.get("/v1/p/default/sync", params={"cursor": 0, "wait": 0}),
+                           await http.get("/v1/p/default/conversations"),
+                           await http.get(f"/v1/p/default/conversations/{conv}/messages"),
+                           await http.get(f"/v1/p/default/files/{file_id}"),
+                           await http.get(f"/v1/p/default/files/{opened[('agent', 'file')]['file_id']}"),
+                           await http.get("/v1/profiles"), await http.get("/v1/keys")]
+                assert all(a.status_code == 200 for a in answers)
+                secrets_ = [crypto.b64e(file_key), opened[("agent", "file")]["key"], opened[("agent", "file")]["thumb"]]
+                for a in answers:
+                    for where, word in said.items():
+                        assert word.encode() not in a.content, f"{where} is readable in {a.request.url.path}"
+                    for word in secrets_:
+                        assert word.encode() not in a.content, f"a file key or preview is readable in {a.request.url.path}"
+                    assert _png() not in a.content
+                # 2. At rest: nothing readable in Izmir's own storage, and no KEK or file key in the clear. The one
+                # readable copy in the Hermes home is the received file that Izmir handed to Hermes for the agent
+                # (Hermes's own cache), nothing else.
+                home = Path(os.environ["HERMES_HOME"])
+                files = [p for p in home.rglob("*") if p.is_file()]
+                own = [p for p in files if "izmir" in p.relative_to(home).parts]
+                assert any(p.suffix == ".db" for p in own)
+                disk = b"".join(p.read_bytes() for p in own)
+                for where, word in said.items():
+                    assert word.encode() not in disk, f"{where} is readable on disk"
+                assert _png() not in disk
+                for key in list(app.keks.values()) + [file_key, crypto.b64d(opened[("agent", "file")]["key"])]:
+                    for form in (key, key.hex().encode(), crypto.b64e(key).encode()):
+                        assert form not in disk, "a key is stored in the clear"
+                readable = {p.relative_to(home).parts[:2] for p in files if b"MARK-" in p.read_bytes()}
+                assert readable == {("cache", "documents")}, readable
+                # 3. Each sealed body belongs to one message: it does not open as any other.
+                keks = app.keks.get
+                for m in sealed:
+                    real = (m["conversation_id"], m["id"], m["sender"], m["type"])
+                    other_sender = "agent" if m["sender"] == "user" else "user"
+                    others = [(uuid.uuid4().hex, m["id"], m["sender"], m["type"]), (conv, first + "x", m["sender"], m["type"]),
+                              (conv, m["id"], other_sender, m["type"]), (conv, m["id"], m["sender"], "other")]
+                    assert crypto.open_json(m["enc"], keks, lambda k: crypto.msg_aad(*real, k))
+                    for wrong in others:
+                        with pytest.raises(crypto.CryptoError):
+                            crypto.open_json(m["enc"], keks, lambda k: crypto.msg_aad(*wrong, k))
+                    with pytest.raises(crypto.CryptoError):  # not as a title either
+                        crypto.open_envelope(m["enc"], keks, lambda k: crypto.title_aad(conv, k))
+                title = (await http.get("/v1/p/default/conversations")).json()["conversations"][0]["title"]
+                with pytest.raises(crypto.CryptoError):  # a title is bound to its chat
+                    crypto.open_envelope(title, keks, lambda k: crypto.title_aad(uuid.uuid4().hex, k))
+                # 4. The app can send content only sealed, and a file only as sealed chunks.
+                plain = {"id": uuid.uuid4().hex, "conversation_id": conv, "type": "text", "text": "readable"}
+                assert (await http.post("/v1/p/default/messages", json=plain)).status_code == 400
+                assert (await http.patch(f"/v1/p/default/conversations/{conv}", json={"title": "readable"})).status_code == 400
+        finally:
+            await adapter.disconnect()
+
+    asyncio.run(flow())
