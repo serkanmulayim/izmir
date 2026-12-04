@@ -614,47 +614,6 @@ class Store:
             self._event("message", message)
         return message
 
-    def voice_to_transcript(self, message_id: str, text: str) -> Optional[dict[str, Any]]:
-        """Turn a user's voice message into its transcript: the message becomes type ``transcript`` with the text
-        (same id, sender and time), the new version is logged for sync, and the recording kept here is deleted. A
-        chat still titled with the recording's file name gets the text as its title. None if ``message_id`` is not
-        a user's voice message (then nothing changes)."""
-        with self._sealing():
-            row = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
-            if row is None or row["sender"] != "user" or row["type"] != "file":
-                return None
-            chat_id = row["conversation_id"]
-            try:
-                old = self.open_body(chat_id, message_id, "user", "file", json.loads(row["body"]))
-            except (crypto.CryptoError, ValueError):
-                return None
-            if not old.get("voice"):
-                return None
-            sealed = self._seal_body(chat_id, message_id, "user", "transcript", {"text": text})
-            self._db.execute("UPDATE messages SET type = 'transcript', body = ? WHERE id = ?", (sealed, message_id))
-            message = _message_out(self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
-            self._event("message", message)
-            # The chat was named after the recording (its first message): name it after the words instead.
-            chat = self._db.execute("SELECT * FROM conversations WHERE id = ?", (chat_id,)).fetchone()
-            named_after_file = " ".join(str(old.get("name") or "").split())[:TITLE_LEN]
-            title = " ".join(text.split())[:TITLE_LEN]
-            if chat is not None and title and named_after_file:
-                try:
-                    current = self.open_title(chat_id, json.loads(chat["title"]))
-                except (crypto.CryptoError, ValueError):
-                    current = None
-                if current == named_after_file:
-                    self._db.execute("UPDATE conversations SET title = ? WHERE id = ?",
-                                     (self._seal_title(chat_id, title), chat_id))
-                    self._event("conversation", self._conversation_out(
-                        self._db.execute("SELECT * FROM conversations WHERE id = ?", (chat_id,)).fetchone()))
-            file_id = str(old.get("file_id") or "")
-            stored = self._db.execute("SELECT path FROM files WHERE id = ?", (file_id,)).fetchone()
-            self._db.execute("DELETE FROM files WHERE id = ?", (file_id,))
-        if stored is not None:
-            Path(stored["path"]).unlink(missing_ok=True)
-        return message
-
     def message_wire(self, message_id: str) -> Optional[dict[str, Any]]:
         """One message as apps receive it (body encrypted), or None."""
         row = self._db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
