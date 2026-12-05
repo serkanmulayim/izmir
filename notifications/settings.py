@@ -30,7 +30,9 @@ TOPIC_RE = re.compile(r"^izmir-[a-z0-9]{8,32}\Z")  # a phone's topic
 APP_URL_RE = re.compile(r"^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.ts\.net(:[0-9]{1,5})?\Z")
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.ts\.net\Z")  # a Tailscale name
 MAC_TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"  # Tailscale's command line on macOS
-HTTPS_HINT = "If Tailscale prints a web address, open it, turn on HTTPS certificates, and run the line again."
+HTTPS_HINT = ("If Tailscale prints a web address, open it and turn on HTTPS certificates; the command then finishes "
+              "by itself (if it has stopped, run it again).")
+DOCS_URL = "https://github.com/serkanmulayim/izmir/blob/main/docs/chapters/notifications.md"  # every step, for people
 INSTALL_HINT = ("Install the ntfy program on this machine (https://docs.ntfy.sh/install/; the steps are in Izmir's "
                 "docs/chapters/notifications.md, section 2). Izmir starts it with the gateway.")
 

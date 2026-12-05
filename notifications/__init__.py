@@ -1,4 +1,4 @@
-"""Notifications through ntfy (https://ntfy.sh), experimental: "you have messages" for phones whose app is closed.
+"""Push notifications through ntfy (https://ntfy.sh), experimental: "you have messages" for phones whose app is closed.
 
 Izmir runs an ntfy server next to the gateway and posts one fixed notification to a topic per phone; the ntfy app
 on the phone shows it. Spec: docs/chapters/notifications.md.

@@ -157,8 +157,10 @@ hermes gateway restart     # Izmir starts its ntfy server with the gateway
 hermes izmir ntfy test     # checks the server and notifies every phone that has notifications on
 ```
 
-`hermes izmir setup` asks the same after the choice "Tailscale", when Tailscale is connected on the machine.
-[The steps](notifications.md#2-turn-it-on), then [the phone](notifications.md#3-the-phone).
+`hermes izmir setup` asks the same in one line after the choice "Tailscale", when Tailscale is connected on the
+machine, and names the link to the details instead of the steps. Most setups answer no:
+[which phone gains what](notifications.md#1-what-it-does). [The steps](notifications.md#2-turn-it-on), then
+[the phone](notifications.md#3-the-phone).
 
 `hermes izmir ntfy` shows the state, `ntfy off` stops the notifications (then restart the gateway).
 

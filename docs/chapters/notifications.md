@@ -1,6 +1,6 @@
 [← Docs index](../index.md)
 
-# Notifications through ntfy (experimental)
+# Push notifications through ntfy (experimental)
 
 - [1. What it does](#1-what-it-does)
 - [2. Turn it on](#2-turn-it-on)
@@ -11,10 +11,27 @@
 
 ## 1. What it does
 
-[ntfy](https://ntfy.sh) is a notification server with its own phone app. With notifications turned on, Izmir runs an
+[ntfy](https://ntfy.sh) is a push notification server with its own phone app. With notifications turned on, Izmir runs an
 ntfy server next to the gateway and posts one fixed notification when Hermes writes while a phone is not connected;
 the ntfy app on that phone shows it. Off by default. **Experimental**: when it fails, notifications do not arrive;
 chats are never affected.
+
+Most setups do not need it. The app has its own notifications, and what ntfy adds depends on the phone. Android
+lets an app keep a process running in the background, so the app stays connected to Izmir (a long poll) and shows
+each message itself. iOS does not: a closed app is woken only by a push notification, which is what ntfy sends.
+
+The two side by side:
+
+| | Android | iPhone and iPad |
+|---|---|---|
+| The app's own notifications (Settings → Notify in the background) | At once. They show the reply or the approval, and a tap opens that chat. | When iOS lets the app check: about every 15 minutes or more. |
+| They stop when | the phone restarts or Android stops the app, until the app is opened again | iOS decides; the app cannot change it |
+| Push notifications through ntfy | At once. Always the same line, never the message; a tap opens the app. | At once. Always the same line, never the message; a tap opens the app. |
+| Use ntfy when | the app should not stay connected in the background, or Android keeps stopping it | notifications should arrive at once |
+| Subscribing in the ntfy app | one button in the app (**Open in ntfy**) | by hand: copy server and topic from the app |
+| What leaves your machines | nothing: the ntfy app talks to your server only | per notification, one request to `ntfy.sh` with a message id and a SHA-256 of the topic's address ([section 4](#4-what-izmir-does-by-itself)); Apple then wakes the ntfy app |
+
+With both kinds on, a connected app shows the message itself and ntfy sends nothing.
 
 ```mermaid
 sequenceDiagram
@@ -68,14 +85,15 @@ Why ntfy, and what it sees: [optional dependencies](optional-dependencies.md#3-n
    ```
 
    Nothing is asked: Izmir reads the machine's Tailscale name (`tailscale status --json`, read only).
-3. Run the line it prints, once. On Linux it needs `sudo`, because only root may change what Tailscale offers
+3. Run this line, once. On Linux it needs `sudo`, because only root may change what Tailscale offers
    ([why](tailscale.md#2-the-commands-that-need-sudo)); Izmir never runs it:
 
    ```
    sudo tailscale serve --bg --https=8443 http://127.0.0.1:2586
    ```
 
-   If Tailscale prints a web address, open it, turn on HTTPS certificates, and run the line again. Turning on HTTPS
+   If Tailscale prints a web address, open it and turn on HTTPS certificates; the command then finishes by itself.
+   Turning on HTTPS
    certificates makes the machine's Tailscale name public in certificate logs (rename the machine first if its name
    should not be public); it stays reachable only inside your tailnet.
 4. `hermes gateway restart`, then `hermes izmir ntfy test`.
@@ -84,12 +102,23 @@ Why ntfy, and what it sees: [optional dependencies](optional-dependencies.md#3-n
 
 ## 3. The phone
 
-1. Install the ntfy app ([docs.ntfy.sh/subscribe/phone](https://docs.ntfy.sh/subscribe/phone/)).
-2. In the app (Purpie): Settings → Notifications → **Notify through ntfy**. The phone gets its own topic from Izmir
+Both need the ntfy app ([docs.ntfy.sh/subscribe/phone](https://docs.ntfy.sh/subscribe/phone/)) and Tailscale turned
+on. No account or password is entered in the ntfy app.
+
+**Android**
+
+1. In the app (Purpie): Settings → Notifications → **Notify through ntfy**. The phone gets its own topic from Izmir
    ([API](api.md#2-endpoints)).
-3. Android: **Open in ntfy** subscribes. iPhone: copy server and topic, and in the ntfy app add a subscription with
-   "Use another server".
+2. **Open in ntfy**: the ntfy app opens, subscribed to that server and topic. Allow its notifications.
+3. Turn **Notify in the background** off, or the app shows the messages itself and ntfy sends nothing.
 4. **Send a test notification** shows whether it arrives.
+
+**iPhone and iPad**
+
+1. In the app (Purpie): Settings → Notifications → **Notify through ntfy**.
+2. In the ntfy app: **+**, turn on "Use another server", and paste the server and the topic (the app has a copy
+   button for each). Allow its notifications.
+3. **Send a test notification** shows whether it arrives.
 
 Switching it off in the app, or `hermes izmir revoke`, makes Izmir forget the phone's topic: nothing is posted to it
 any more.

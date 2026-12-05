@@ -84,7 +84,7 @@ def setup(parser: argparse.ArgumentParser) -> None:
     v = sub.add_parser("voice", help="Let apps offer voice messages for this profile (the models are set in Hermes: "
                                      "stt.provider, tts.provider)")
     v.add_argument("state", nargs="?", choices=("on", "off"), help="Turn it on or off (leave out to show it)")
-    n = sub.add_parser("ntfy", help="Notifications through ntfy (experimental), for every profile Izmir serves: the "
+    n = sub.add_parser("ntfy", help="Push notifications through ntfy (experimental), for every profile Izmir serves: the "
                                     "phone's ntfy app shows \"You have messages\" while the app is closed. Needs "
                                     "Tailscale and the ntfy program on this machine")
     n.add_argument("state", nargs="?", choices=("on", "off", "test"),

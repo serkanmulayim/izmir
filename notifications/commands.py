@@ -7,7 +7,7 @@ from . import settings as cfg
 from .notifier import post_all
 from .ntfy_server import NtfyServer, find_program
 
-LABEL = f"Notifications through ntfy ({cfg.EXPERIMENTAL})"  # how the feature is named to the person
+LABEL = f"Push notifications through ntfy ({cfg.EXPERIMENTAL})"  # how the feature is named to the person
 NEEDS_TAILSCALE = "The notifications need Tailscale on this machine"  # said when Tailscale cannot be read
 
 
@@ -40,15 +40,19 @@ def print_steps(settings: cfg.Settings, out: Callable[[str], None] = print) -> N
         "reachable only inside your tailnet.")
 
 
-def turn_on(program: Optional[str] = None, out: Callable[[str], None] = print) -> bool:
+def turn_on(program: Optional[str] = None, out: Callable[[str], None] = print, brief: bool = False) -> bool:
     """Turn the notifications on for the deployment: reads this machine's Tailscale name and saves the phones'
-    address; returns whether they are on. Asks nothing."""
+    address; returns whether they are on. Asks nothing. ``brief`` (the setup question): one line with the link to
+    the steps instead of the steps themselves."""
     name, problem = cfg.tailscale_name()
     if not name:
         out(f"{NEEDS_TAILSCALE}: {problem}. Nothing was changed.")
         return False
     settings = cfg.save(enabled=True, app_url=cfg.app_url_for(name), program=program)
-    out(f"{LABEL}: on, for every profile Izmir serves.")
+    if brief:
+        out(f"✓ Notifications on. Two steps remain on this machine (the ntfy program, one Tailscale line): {cfg.DOCS_URL}")
+        return True
+    out(f"{LABEL}: on, for every profile Izmir serves. Details: {cfg.DOCS_URL}")
     print_steps(settings, out)
     return True
 
@@ -62,8 +66,8 @@ def ask_in_setup(prompt: Callable[[str, str], str], out: Callable[[str], None] =
     """The setup question, asked after the Tailscale choice and only when Tailscale is connected here."""
     settings = cfg.load()
     name, problem = cfg.tailscale_name()
-    out(f"\n{LABEL}: the phone's ntfy app shows \"You have messages\" while the app is closed. Izmir runs its own "
-        "ntfy server for it, reachable only through Tailscale.")
+    out(f"\n{LABEL}, optional: \"You have messages\" on the phone while the app is closed. Most setups do not "
+        f"need it. See {cfg.DOCS_URL} for details.")
     if not name:
         out(f"  Not offered: {NEEDS_TAILSCALE.lower()} ({problem}).")
         if settings.enabled:
@@ -71,7 +75,7 @@ def ask_in_setup(prompt: Callable[[str, str], str], out: Callable[[str], None] =
             out("  ✓ Notifications off.")
         return
     if prompt("Turn them on? (y/n)", "y" if settings.enabled else "n").lower().startswith("y"):
-        turn_on(out=lambda text: out("  " + text))
+        turn_on(out=lambda text: out("  " + text), brief=True)
     else:
         turn_off()
         out("  ✓ Notifications off.")

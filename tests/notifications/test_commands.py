@@ -43,9 +43,9 @@ def test_ntfy_on_off_and_the_status_line(env, monkeypatch, capsys, tmp_path, ntf
     out = capsys.readouterr().out
     settings = cfg.load()
     assert settings == cfg.Settings(True, "https://my-hermes.example.ts.net:8443", 2586, ntfy_program)
-    assert "Notifications through ntfy (experimental): on, for every profile Izmir serves." in out
+    assert f"Push notifications through ntfy (experimental): on, for every profile Izmir serves. Details: {cfg.DOCS_URL}" in out
     assert "tailscale serve --bg --https=8443 http://127.0.0.1:2586" in out
-    assert "If Tailscale prints a web address, open it, turn on HTTPS certificates, and run the line again." in out
+    assert "open it and turn on HTTPS certificates; the command then finishes by itself" in out
     assert "public in certificate logs" in out and "Restart the gateway to apply: hermes gateway restart" in out
     assert "Note:" not in out  # the ntfy program is there
     assert "ntfy starts with the gateway" in out
@@ -134,11 +134,14 @@ def test_the_setup_question_follows_the_tailscale_choice(env, monkeypatch, capsy
         return [q for q in asked if "Turn them on?" in q and "served" not in q]
 
     capsys.readouterr()
-    # Route 1 with Tailscale connected: asked once, default no; "y" turns them on and prints the line to run.
+    # Route 1 with Tailscale connected: asked once, default no, with the link to the details; "y" turns them on
+    # and names the link again instead of printing the steps.
     _tailscale(tmp_path, monkeypatch)
     out = run("1", "my-hermes:8790", "y")
     assert len(questions()) == 1 and "[n]" in questions()[0]
-    assert "Notifications through ntfy (experimental)" in out and "tailscale serve --bg --https=8443" in out
+    assert f"Push notifications through ntfy (experimental), optional" in out and f"See {cfg.DOCS_URL} for details." in out
+    assert f"Two steps remain on this machine (the ntfy program, one Tailscale line): {cfg.DOCS_URL}" in out
+    assert "tailscale serve" not in out.split("Push notifications through ntfy")[1]  # no steps in setup: the link has them
     assert cfg.load().enabled and cfg.load().app_url == "https://my-hermes.example.ts.net:8443"
     assert store.load_shared_config()["host"] == "127.0.0.1"
     # Again: the default is now yes (Enter keeps it); "n" turns them off.
@@ -156,7 +159,7 @@ def test_the_setup_question_follows_the_tailscale_choice(env, monkeypatch, capsy
     _tailscale(tmp_path, monkeypatch)
     for route, address in (("2", "192.168.1.20:8790"), ("3", "izmir.example.com")):
         out = run(route, address)
-        assert questions() == [] and "Notifications through ntfy" not in out, route
+        assert questions() == [] and "Push notifications through ntfy" not in out, route
 
 
 def test_ntfy_test_and_status_with_a_running_gateway(env, monkeypatch, capsys, ntfy_program):
